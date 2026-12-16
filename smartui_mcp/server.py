@@ -188,7 +188,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
 
     @server.tool()
     async def project_context(project_root: str) -> Any:
-        """读取项目、参考、风格及组件摘要，返回后续写入必须提供的 revision。受管文档被手改时明确报错。"""
+        """读取结构化项目资料、参考、风格及组件摘要，返回后续写入必须提供的 revision。自动生成的 Markdown 不参与读取。"""
         return _project_summary(await asyncio.to_thread(projects.context, project_root))
 
     @server.tool()
@@ -242,7 +242,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     @server.tool()
     async def project_update_style(project_root: str, expected_revision: str, description: str,
                                    rules: list[dict[str, Any]], parameters: dict[str, Any], reference_ids: list[str]) -> Any:
-        """更新当前风格规则和共用参数；内容摘要变化使相关产物需要复查，不代表用户确认。"""
+        """更新风格。规则和参考变化只提示 style_review，共用参数变化需用 project_draw_component 核对计划。"""
         return _project_summary(await asyncio.to_thread(projects.update_style, project_root, expected_revision,
                                                         description, rules, parameters, reference_ids))
 
@@ -275,14 +275,14 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     @server.tool()
     async def project_draw_component(project_root: str, expected_revision: str, component_id: str,
                                      layers: list[str] | None = None) -> Any:
-        """执行当前项目程序，保存重开并校验源文件后覆盖当前产物。layers 指定局部节点，未选节点必须保持；失败不覆盖源文件，最近诊断留在 .smartui/。"""
+        """执行项目程序。计划相同且已验证的原产物完整时返回 reused=true，沿用原运行。计划变化时保存重开校验再发布。layers 选择局部节点，改名也须选中，未选节点必须保持。"""
         return await asyncio.to_thread(draw_component, project_root, expected_revision, component_id, layers,
                                         client=renderer, store=projects)
 
     @server.tool()
     async def project_save_program(project_root: str, expected_revision: str, program_id: str,
                                    name: str, description: str, source: str) -> Any:
-        """覆盖当前 Python 绘制程序，校验语法并更新摘要。程序实现 build(parameters, spec, component_id)，历史由 Git 管理。"""
+        """登记实现 build(parameters, spec, component_id) 的 Python 源码，校验语法并更新摘要。接纳外部编辑时必须传入与磁盘字节一致的源码。"""
         return _project_summary(await asyncio.to_thread(projects.save_program, project_root, expected_revision,
                                                         program_id, name, description, source))
 

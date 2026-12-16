@@ -90,16 +90,19 @@ def test_stale_revision_cannot_overwrite_new_component(store, project):
 
 
 @pytest.mark.parametrize("filename", ["style.md", "components.md", "typography.md"])
-def test_manual_document_edits_are_detected_before_read_or_write(store, project, filename):
+@pytest.mark.parametrize("missing", [False, True])
+def test_derived_documents_do_not_block_reads_and_are_regenerated_on_write(store, project, filename, missing):
     root = Path(project["project_root"])
-    before = (root / "smart-ui/project.json").read_bytes()
-    (root / "smart-ui/docs" / filename).write_text("手工更新，必须保留", encoding="utf-8")
-    with pytest.raises(ProjectError, match="受管文档已被修改"):
-        store.context(str(root))
-    with pytest.raises(ProjectError, match="受管文档已被修改"):
-        define(store, project)
-    assert (root / "smart-ui/project.json").read_bytes() == before
-    assert (root / "smart-ui/docs" / filename).read_text(encoding="utf-8") == "手工更新，必须保留"
+    document = root / "smart-ui/docs" / filename
+    if missing:
+        document.unlink()
+    else:
+        document.write_bytes(b"changed")
+    assert store.context(str(root)) == project
+    assert not document.exists() if missing else document.read_bytes() == b"changed"
+    updated = define(store, project)
+    assert "中文项目" in document.read_text(encoding="utf-8")
+    assert hashlib.sha256(document.read_bytes()).hexdigest() == updated["data"]["document_hashes"][filename]
 
 
 def test_projects_are_isolated(store, project, tmp_path):
@@ -289,20 +292,32 @@ def test_existing_orphan_program_file_is_not_overwritten(store, project):
     assert orphan.read_text(encoding="utf-8") == "保留未登记的源码"
     assert store.context(project["project_root"]) == project
 
-@pytest.mark.parametrize("access", ["context", "get_program", "save_program"])
+@pytest.mark.parametrize("access", ["get_program", "save_program"])
 def test_program_tampering_is_reported_before_read_or_update(store, project, access):
     project = save_program(store, project)
     path = Path(project["project_root"]) / "smart-ui/programs/button.py"
     path.write_text("result = ['手改']\n", encoding="utf-8")
     before = (Path(project["project_root"]) / "smart-ui/project.json").read_bytes()
     with pytest.raises(ProjectError, match="手动修改.*摘要不一致"):
-        if access == "context":
-            store.context(project["project_root"])
-        elif access == "get_program":
+        if access == "get_program":
             store.get_program(project["project_root"], "button")
         else:
             save_program(store, project)
     assert (Path(project["project_root"]) / "smart-ui/project.json").read_bytes() == before
+
+
+def test_explicitly_register_matching_external_program_without_overwriting_it(store, project):
+    project = save_program(store, project)
+    root = project["project_root"]
+    path = Path(root) / "smart-ui/programs/button.py"
+    source = "result = ['手改']\r\n"
+    path.write_bytes(source.encode())
+    stamp = path.stat().st_mtime_ns
+    assert store.context(root) == project
+    changed = save_program(store, project, source)
+    assert changed["revision"] != project["revision"]
+    assert store.get_program(root, "button")["source"] == source
+    assert path.stat().st_mtime_ns == stamp
 
 
 def test_program_metadata_cannot_redirect_source_outside_managed_directory(store, project, tmp_path):

@@ -78,8 +78,6 @@ class UnityStore:
         layout = ProjectLayout(root)
         path = layout.persistent(REGISTRY)
         if not path.exists():
-            if layout.persistent(DOCUMENT).exists():
-                raise ProjectError(f"Unity 目录文档未登记，不能覆盖：{DOCUMENT}")
             return source, source_revision, {"schema_version": 1, "controls": {}, "handoffs": {},
                                             "document_sha256": None}, None
         try:
@@ -87,6 +85,7 @@ class UnityStore:
             _fields(registry, {"schema_version", "controls", "handoffs", "document_sha256"}, REGISTRY)
             if type(registry["schema_version"]) is not int or registry["schema_version"] != 1:
                 raise ProjectError(f"{REGISTRY} 只接受 schema_version=1")
+            _digest(registry["document_sha256"], f"{REGISTRY}.document_sha256")
             for collection in ("controls", "handoffs"):
                 if not isinstance(registry[collection], dict):
                     raise ProjectError(f"{REGISTRY}.{collection} 必须是对象")
@@ -112,13 +111,10 @@ class UnityStore:
                 _fields(record, {"request", "manifest", "page_signatures"}, f"接入计划 {key}")
                 _model(HandoffRequest, record["request"], f"接入计划 {key}")
                 _fields(record["manifest"], {"path", "sha256"}, f"接入计划 {key} 清单")
-                expected = layout.persistent_relative(f"unity/handoffs/{key}.json")
+                expected = f"{layout.data_root}/unity/handoffs/{key}.json"
                 if record["manifest"]["path"] != expected:
                     raise ProjectError(f"接入计划 {key} 清单路径必须为 {expected}")
-                manifest_bytes = layout.resolve(expected).read_bytes()
-                if _sha(manifest_bytes) != record["manifest"]["sha256"]:
-                    raise ProjectError(f"接入清单摘要不一致：{expected}")
-                manifest = _model(HandoffManifest, json.loads(manifest_bytes), f"接入清单 {key}")
+                _digest(record["manifest"]["sha256"], f"接入计划 {key} 清单 sha256")
                 signatures = record["page_signatures"]
                 page_ids = {page["id"] for page in record["request"]["pages"]}
                 if not isinstance(signatures, dict) or set(signatures) != page_ids:
@@ -127,24 +123,32 @@ class UnityStore:
                     _fields(signature, {"direct_sha256", "dependency_sha256"}, f"接入计划 {key}/{page_id} 签名")
                     for field, value in signature.items():
                         _digest(value, f"接入计划 {key}/{page_id}/{field}")
-                actual_signatures = {page["id"]: {field: page[field] for field in ("direct_sha256", "dependency_sha256")}
-                                     for page in manifest["pages"]}
-                actual_request = {"schema_version": 1, "adapter_id": manifest["adapter_id"],
-                                  "adapter_version": manifest["adapter_version"], "pages": [
-                    {field: value for field, value in page.items() if field not in ("direct_sha256", "dependency_sha256")}
-                    for page in manifest["pages"]]}
-                if actual_signatures != signatures or actual_request != record["request"]:
-                    raise ProjectError(f"接入计划 {key} 的请求或页面签名与清单不一致")
-                if manifest["handoff_id"] != key or manifest["project_id"] != source["project_id"]:
-                    raise ProjectError(f"接入清单 {key} 的项目或交付标识不一致")
-            document = layout.persistent(DOCUMENT).read_bytes()
-            if _sha(document) != registry["document_sha256"]:
-                raise ProjectError(f"受管文档已被修改：{DOCUMENT}；请通过控件工具维护")
-            if document != self._render(root, registry, self._effective(registry, source)).encode("utf-8"):
-                raise ProjectError(f"Unity 登记与受管文档不一致：{DOCUMENT}；请通过控件工具维护")
+            self._effective(registry, source)
             return source, source_revision, registry, spec_sha256(registry)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ProjectError(f"无法读取 Unity 登记 {REGISTRY}：{error}") from error
+
+    @staticmethod
+    def _verify_handoff(path, project_id, handoff_id, record):
+        relative = record["manifest"]["path"]
+        try:
+            payload = path.read_bytes()
+            if _sha(payload) != record["manifest"]["sha256"]:
+                raise ProjectError(f"接入清单摘要不一致：{relative}")
+            manifest = _model(HandoffManifest, json.loads(payload), f"接入清单 {handoff_id}")
+        except (OSError, ValueError) as error:
+            raise ProjectError(f"无法读取接入清单 {relative}：{error}") from error
+        signature_fields = ("direct_sha256", "dependency_sha256")
+        signatures = {page["id"]: {field: page[field] for field in signature_fields}
+                      for page in manifest["pages"]}
+        request = {"schema_version": 1, "adapter_id": manifest["adapter_id"],
+                   "adapter_version": manifest["adapter_version"], "pages": [
+                       {field: value for field, value in page.items() if field not in signature_fields}
+                       for page in manifest["pages"]]}
+        if signatures != record["page_signatures"] or request != record["request"]:
+            raise ProjectError(f"接入计划 {handoff_id} 的请求或页面签名与清单不一致")
+        if manifest["handoff_id"] != handoff_id or manifest["project_id"] != project_id:
+            raise ProjectError(f"接入清单 {handoff_id} 的项目或交付标识不一致")
 
     @staticmethod
     def _effective(registry, source):
@@ -238,7 +242,7 @@ class UnityStore:
         return {"project_root": str(root), "revision": revision, "source_revision": source_revision,
                 "schema_version": 1, "configured": revision is not None, "controls": controls,
                 "handoffs": deepcopy(registry["handoffs"]),
-                "document": str(ProjectLayout(root).persistent(DOCUMENT)) if revision is not None else None}
+                "document": str(root / ProjectLayout.data_root / DOCUMENT) if revision is not None else None}
 
     def context(self, project_root):
         root = self.projects._root(project_root)
@@ -347,19 +351,24 @@ class UnityStore:
             raise ProjectError("Unity 登记 revision 冲突，请重新读取控件目录；未启用时使用 null")
 
     def _write(self, root, source, source_revision, registry, artifacts=None):
+        layout = ProjectLayout(root)
+        registry_path = layout.persistent(REGISTRY)
+        document_path = layout.persistent(DOCUMENT)
+        if not registry_path.exists() and document_path.exists():
+            raise ProjectError(f"Unity 目录文档未登记，不能覆盖：{DOCUMENT}")
         effective = self._effective(registry, source)
-        document = self._render(root, registry, effective).encode("utf-8")
+        document = self._render(registry, effective).encode("utf-8")
         registry["document_sha256"] = _sha(document)
         payload = (_json(registry) + "\n").encode("utf-8")
         result = self._context(root, source, source_revision, registry, spec_sha256(registry))
         files = dict(artifacts or {})
-        files[ProjectLayout(root).persistent(DOCUMENT)] = document
-        files[ProjectLayout(root).persistent(REGISTRY)] = payload
-        self.projects._publish_batch(ProjectLayout(root), files)
+        files[document_path] = document
+        files[registry_path] = payload
+        self.projects._publish_batch(layout, files)
         return result
 
     @staticmethod
-    def _render(root, registry, effective):
+    def _render(registry, effective):
         lines = ["# Unity 基础控件目录与使用说明", "", "本文由当前控件登记生成，通过项目工具维护。历史由 Git 保存。", "",
                  "预制体文件核对只覆盖文本对象标识、GUID、嵌套来源和摘要；Unity 导入、组件类型及运行效果尚未验证。", "",
                  "创建版式时选择已登记控件并保留预制体嵌套。只传入明确需要的实例参数，其余属性继承。", ""]
@@ -403,7 +412,6 @@ class UnityStore:
     def _sources(self, root, definitions, source, extra_assets):
         from .image_assets import verify_image_record
         from .page_dependencies import asset_source_issues, component_needs_review
-        from .projects import style_sha256
         from .typography import resolve_style, validate_font
 
         assets = set(extra_assets)
@@ -434,7 +442,7 @@ class UnityStore:
             typography[key]["font_path"] = layout.relative(style["font_path"])
         for key in sorted(components):
             component = source["components"][key]
-            if component_needs_review(source, component, style_sha256(source["style"])):
+            if component_needs_review(source, component, spec_sha256(source["style"]["parameters"])):
                 raise ProjectError(f"来源组件 {key} 尚未按当前输入制作，请先完成制作与导出")
             for field in ("document", "preview", "plan_path", "style_snapshot_path"):
                 layout.require_persistent_input(component["latest_run"][field], f"Unity 来源组件 {key}/{field}")
@@ -451,6 +459,14 @@ class UnityStore:
             source, source_revision, registry, revision = self._read(root)
             self._revision(expected_revision, revision)
             self.projects._check_id_collision(registry["handoffs"], handoff_id, "handoff_id")
+            layout = ProjectLayout(root)
+            path = layout.persistent(f"unity/handoffs/{handoff_id}.json")
+            relative = path.relative_to(root).as_posix()
+            previous = registry["handoffs"].get(handoff_id)
+            if previous is not None:
+                self._verify_handoff(path, source["project_id"], handoff_id, previous)
+            elif path.exists():
+                raise ProjectError(f"未登记的接入清单已存在，不能覆盖：{relative}")
             effective = self._effective(registry, source)
             request = validate_handoff(request, effective, source)
             selected = {node["control_id"] for page in request["pages"] for node in page["instances"]}
@@ -464,7 +480,6 @@ class UnityStore:
                               "slot_sources": deepcopy(registry["controls"][key]["prefab"]["slot_sources"])} for key in closure}
             pages, signatures, changes = [], {}, {}
             all_assets, all_styles, all_components = {}, {}, {}
-            previous = registry["handoffs"].get(handoff_id)
             for page in request["pages"]:
                 page_keys = _closure({node["control_id"] for node in page["instances"]}, registry["controls"])
                 extra_assets = {value for node in page["instances"] for parameter, value in node["parameters"].items()
@@ -494,10 +509,6 @@ class UnityStore:
                         "component_inputs": all_components, "pages": pages,
                         "unity_validation": "not_performed"}
             _model(HandoffManifest, manifest, f"交付清单 {handoff_id}")
-            relative = ProjectLayout(root).persistent_relative(f"unity/handoffs/{handoff_id}.json")
-            path = ProjectLayout(root).resolve(relative)
-            if previous is None and path.exists():
-                raise ProjectError(f"未登记的接入清单已存在，不能覆盖：{relative}")
             payload = (_json(manifest) + "\n").encode("utf-8")
             registry["handoffs"][handoff_id] = {"request": request, "manifest": {"path": relative, "sha256": _sha(payload)},
                                                "page_signatures": signatures}

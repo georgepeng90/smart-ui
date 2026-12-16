@@ -15,6 +15,7 @@ from PIL import Image, __version__ as PILLOW_VERSION
 from .comparisons import RUN_FIELDS, _check_output_size, _open_verified_image
 from .image_assets import _file_path, verify_image_record
 from .layout import ProjectLayout, UNITY_SPRITES
+from .page_dependencies import component_needs_review
 from .production_design import check_artwork_size, check_export_region, current_design, export_design
 from .projects import spec_sha256
 from .references import _sha256, _temporary_directory
@@ -239,8 +240,8 @@ def prepare_exports(project_root, paths, state, component_id, exports):
         raise ValueError("exports 必须包含 1 到 64 项导出定义")
     source_path, source = _source(layout, state, component_id)
     design = current_design(state, component_id)
-    if source["run"]["spec_sha256"] != spec_sha256(state["components"][component_id]["spec"]):
-        raise ValueError(f"组件 {component_id} 的成功产物与当前规格不一致，请按已登记的 1× 规格重新绘制再导出")
+    if component_needs_review(state, state["components"][component_id], spec_sha256(state["style"]["parameters"])):
+        raise ValueError(f"组件 {component_id} 的绘制输入已变化，请调用 project_draw_component 核对计划后再导出")
     manifest_path = _manifest_path(layout, component_id)
     previous_export = state.get("exports", {}).get(component_id)
     manifest_hash = None
@@ -255,7 +256,8 @@ def prepare_exports(project_root, paths, state, component_id, exports):
     images = state.get("images", {})
     for asset_id, record in images.items():
         if record.get("provenance", {}).get("kind") == "component_export":
-            path, _ = _production_path(layout, record["output_path"])
+            # 这里只建立路径归属关系。实际输出时再核对本次目标目录和文件。
+            path = layout.root / layout._relative_directory(record["output_path"], "output_path")
             if path in owners:
                 raise ValueError(f"不同资产占用了同一生产路径：{path}")
             owners[path] = asset_id

@@ -14,6 +14,44 @@ from test_page_layouts import exported_project, image_node, label, project_font,
 from test_review_workflow import project, record_sample_run
 
 
+@pytest.mark.parametrize("change", ["rules", "references"])
+def test_visual_guidance_keeps_export_and_page_current(exported_project, change):
+    store, context = exported_project
+    root = context["project_root"]
+    saved = save(store, context, [image_node()])
+    built = store.build_layout(root, saved["revision"], "screen")
+    style = context["data"]["style"]
+    rules = style["rules"] + [{"id": "icon", "description": "背包图标使用深色轮廓"}] if change == "rules" else style["rules"]
+    references = [] if change == "references" else style["reference_ids"]
+    updated = store.update_style(root, built["revision"], style["description"], rules, style["parameters"], references)
+    component = updated["data"]["components"]["sample"]
+    assert component["style_review"] and not component["needs_review"]
+    assert component["latest_run"] == context["data"]["components"]["sample"]["latest_run"]
+    assert updated["data"]["images"] == context["data"]["images"]
+    dependencies = store.page_dependencies(root)
+    assert dependencies["components"]["sample"]["style_review"]
+    assert dependencies["assets"]["button"]["source_issue"] is None
+    assert dependencies["pages"]["screen"]["status"] == "current"
+    assert store.get_page_build(root, "screen")["is_current"]
+    assert store.build_layout(root, updated["revision"], "screen")["is_current"]
+
+
+def test_guidance_change_keeps_registered_artwork_with_combined_style_digest(exported_project):
+    store, context = exported_project
+    root = context["project_root"]
+    path = Path(root) / "smart-ui/components/sample.json"
+    source = json.loads(path.read_bytes())
+    del source["latest_run"]["parameters_sha256"], source["latest_run"]["guidance_sha256"]
+    path.write_text(json.dumps(source), encoding="utf-8")
+    current = store.context(root)
+    style = current["data"]["style"]
+    updated = store.update_style(root, current["revision"], "", [], style["parameters"], [])
+    assert updated["data"]["components"]["sample"]["style_review"]
+    assert store.page_dependencies(root)["assets"]["button"]["source_issue"] is None
+    store.update_style(root, updated["revision"], "", [], {"outline": 4}, [])
+    assert store.page_dependencies(root)["assets"]["button"]["source_issue"]["reason"] == "component_inputs_changed"
+
+
 @pytest.mark.parametrize("mode", ["custom", "default", "no-device", "clean", "new"])
 def test_rebuild_preserves_page_annotation_settings_outside_unity_assets(tmp_path, mode):
     root = tmp_path / "Unity Project"
@@ -89,7 +127,7 @@ def test_dependencies_report_export_and_page_staleness_until_the_current_run_is_
     current = save(store, current, [label], layout_id="text-only")
     query = store.page_dependencies(root)
     assert query["components"]["sample"] == {
-        "asset_ids": ["button"], "uses": [], "needs_review": False, "latest_run_id": "first"}
+        "asset_ids": ["button"], "uses": [], "needs_review": False, "style_review": False, "latest_run_id": "first"}
     assert query["assets"]["button"]["uses"] == [{"layout_id": "screen", "node_id": "button-instance"}]
     assert query["text_styles"]["button-label"] == [
         {"layout_id": "screen", "node_id": "label"}, {"layout_id": "text-only", "node_id": "label"}]

@@ -13,9 +13,9 @@ from PIL import Image
 from .client import PhotoCraftCapabilityError, PhotoCraftClient
 from .layout import ProjectLayout
 from .photocraft import NativeDocumentError, apply_plan, editable_parts, read_document
-from .projects import ProjectError, ProjectStore, spec_sha256, style_sha256
+from .projects import ProjectStore, spec_sha256, style_sha256
 from .programs import run_program
-from .production_design import check_artwork_size, current_design
+from .production_design import check_artwork_size
 
 
 def _write(path, value):
@@ -27,18 +27,10 @@ def _sha(path):
 
 
 def _prepare(project_root, component_id, store, expected_revision=None):
-    context = store.context(project_root)
-    if expected_revision is not None and context["revision"] != expected_revision:
-        raise ProjectError("项目版本已变化，请重新读取 project_context")
-    if component_id not in context["data"]["components"]:
-        raise ProjectError("尚未定义组件：" + component_id)
+    context, program = store.drawing_inputs(project_root, component_id, expected_revision)
     spec = context["data"]["components"][component_id]["spec"]
-    design = current_design(context["data"], component_id)
-    program = store.get_program(project_root, spec["program_id"])
-    if program["sha256"] != context["data"]["programs"][spec["program_id"]]["sha256"]:
-        raise ProjectError("读取期间绘制程序已变化，请重新读取 project_context")
     plan = run_program(program["source"], context["data"]["style"]["parameters"], spec, component_id)
-    check_artwork_size(design, (plan["width"], plan["height"]), component_id)
+    check_artwork_size(spec["design"], (plan["width"], plan["height"]), component_id)
     return context, program, plan
 
 
@@ -51,7 +43,7 @@ def plan_component(project_root, component_id, *, store=None):
 
 
 def _structure(plan):
-    return [{key: node[key] for key in ("key", "name", "kind", "parent")} for node in plan["nodes"]]
+    return [(node["key"], node["kind"], node["parent"]) for node in plan["nodes"]]
 
 
 def _check_update(plan, previous, layers):
@@ -147,9 +139,16 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
         plan_bytes = Path(latest["plan_path"]).read_bytes()
         if hashlib.sha256(plan_bytes).hexdigest() != latest["artifact_hashes"]["plan_path"]:
             raise ValueError("当前产物的绘制计划已被修改，不能据此更新组件")
-        _check_update(plan, json.loads(plan_bytes), layers)
+        previous_plan = json.loads(plan_bytes)
+        _check_update(plan, previous_plan, layers)
+        if (latest["status"] == "verified" and spec_sha256(plan) == spec_sha256(previous_plan)
+                and Path(latest["preview"]).is_file() and Path(latest["style_snapshot_path"]).is_file()):
+            revision = store._reuse_run(project_root, expected_revision, component_id)
+            return {"project_root": str(root), "revision": revision, "component_id": component_id,
+                    "reused": True, "run_id": latest["run_id"], "document": str(document),
+                    "preview": latest["preview"], "program_id": program["id"], "program_sha256": program["sha256"]}
         before = read_document(document)
-        _check_identity(before, plan, latest["layer_ids"])
+        _check_identity(before, previous_plan, latest["layer_ids"])
     elif document.exists():
         raise ValueError("目标源文件已存在但没有对应成功记录，不能覆盖：" + str(document))
 
@@ -251,7 +250,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
     current = updated["data"]["components"][component_id]["latest_run"]
     shutil.rmtree(run_dir)
     return {"project_root": str(root), "revision": updated["revision"], "component_id": component_id,
-            "run_id": run_id, "document": str(document), "preview": current["preview"],
+            "reused": False, "run_id": run_id, "document": str(document), "preview": current["preview"],
             "style_sha256": current["style_sha256"], "verification": verification, "backend": record["backend"],
             "program_id": program["id"], "program_sha256": program["sha256"],
             "drawing_elapsed_ms": record["drawing_elapsed_ms"]}

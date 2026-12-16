@@ -33,12 +33,29 @@ def spec_sha256(spec: dict) -> str:
 
 
 def style_sha256(style: dict) -> str:
-    """计算风格规则、共用参数及参考引用的稳定摘要。"""
+    """核对制作时保存的完整风格依据。"""
     try:
         inputs = {field: style[field] for field in ("rules", "parameters", "reference_ids")}
     except KeyError as error:
         raise ProjectError(f"风格缺少绘制依据字段：{error.args[0]}") from error
     return spec_sha256(inputs)
+
+
+def _guidance_sha256(style):
+    return spec_sha256({"rules": style["rules"], "reference_ids": style["reference_ids"]})
+
+
+def _capture_style_inputs(run, style):
+    run["parameters_sha256"] = spec_sha256(style["parameters"])
+    run["guidance_sha256"] = _guidance_sha256(style)
+
+
+def plan_inputs_sha256(state, component, parameters_sha256):
+    """把一次等价计划核验限定到该次运行和本次实际绘制输入。"""
+    spec = component["spec"]
+    return spec_sha256({"run_id": component["latest_run"]["run_id"], "spec": spec,
+                        "parameters_sha256": parameters_sha256,
+                        "program_sha256": state["programs"][spec["program_id"]]["sha256"]})
 
 
 def _sha(payload: bytes) -> str:
@@ -152,9 +169,13 @@ class ProjectStore:
             layout = ProjectLayout(root, state["paths"])
             relative = f"{layout.paths['programs']}/{program_id}.py"
             path = self._program_path(layout, relative)
-            if program_id not in state["programs"] and path.exists():
-                raise ProjectError(f"未登记的程序文件已存在，不能覆盖：{path}")
             payload = source.encode("utf-8")
+            if path.exists():
+                if program_id not in state["programs"]:
+                    raise ProjectError(f"未登记的程序文件已存在，不能覆盖：{path}")
+                current = path.read_bytes()
+                if current != payload and _sha(current) != state["programs"][program_id]["sha256"]:
+                    raise ProjectError(f"程序源码已被手动修改，摘要不一致：{relative}。请先核对，再传入与磁盘一致的源码")
             state["programs"][program_id] = {"id": program_id, "name": name, "description": description,
                                             "sha256": _sha(payload), "source_path": relative}
             return self._write(root, state, {path: payload})
@@ -166,16 +187,32 @@ class ProjectStore:
             state, _ = self._read(root)
             if program_id not in state["programs"]:
                 raise ProjectError(f"程序不存在：{program_id}")
-            program = deepcopy(state["programs"][program_id])
-            try:
-                layout = ProjectLayout(root, state["paths"])
-                payload = self._program_path(layout, program["source_path"]).read_bytes()
-                if _sha(payload) != program["sha256"]:
-                    raise ProjectError(f"程序源码已被手动修改，摘要不一致：{program['source_path']}")
-                program["source"] = payload.decode("utf-8")
-            except (OSError, UnicodeError) as error:
-                raise ProjectError(f"无法读取程序源码：{program['source_path']}；{error}") from error
-            return program
+            return self._load_program(ProjectLayout(root), state["programs"][program_id])
+
+    def _load_program(self, layout, program):
+        relative = program["source_path"]
+        try:
+            payload = self._program_path(layout, relative).read_bytes()
+            if _sha(payload) != program["sha256"]:
+                raise ProjectError(f"程序源码已被手动修改，摘要不一致：{relative}")
+            return {**program, "source": payload.decode("utf-8")}
+        except (OSError, UnicodeError) as error:
+            raise ProjectError(f"无法读取程序源码：{relative}；{error}") from error
+
+    def drawing_inputs(self, project_root, component_id, expected_revision):
+        from .production_design import current_design
+
+        root = self._root(project_root)
+        with self._lock(root):
+            state, revision = self._read(root)
+            if expected_revision is not None:
+                self._revision(root, expected_revision, revision)
+            if component_id not in state["components"]:
+                raise ProjectError("尚未定义组件：" + component_id)
+            current_design(state, component_id)
+            spec = state["components"][component_id]["spec"]
+            program = self._load_program(ProjectLayout(root), state["programs"][spec["program_id"]])
+            return {"project_root": str(root), "revision": revision, "data": state}, program
 
     def update_style(self, project_root: str, expected_revision: str, description: str,
                      rules: list[dict], parameters: dict, reference_ids: list[str]) -> dict:
@@ -189,6 +226,12 @@ class ProjectStore:
             self._references(state, reference_ids, "style.reference_ids")
             self._rule_references(state, rules)
             style = state["style"]
+            # 对只有完整风格摘要的产物，趁原风格仍可核对时拆分绘制参数和视觉依据。
+            previous = style_sha256(style)
+            for component in state["components"].values():
+                run = component["latest_run"]
+                if run and run["style_sha256"] == previous and "parameters_sha256" not in run:
+                    _capture_style_inputs(run, style)
             style.update(description=description, rules=deepcopy(rules), parameters=deepcopy(parameters),
                          reference_ids=deepcopy(reference_ids), user_confirmation=None)
         return self._update(project_root, expected_revision, change)
@@ -323,8 +366,29 @@ class ProjectStore:
                     raise ProjectError(f"组件 {component_id} 无法登记预览 {path}：{error}") from error
             record["artifact_hashes"][field] = _sha(payload)
         record["user_confirmation"] = None
+        _capture_style_inputs(record, state["style"])
         component["latest_run"] = record
+        component.pop("equivalent_inputs_sha256", None)
         component["user_confirmation"] = None
+
+    def _reuse_run(self, project_root, expected_revision, component_id):
+        """核对已比较的计划和原产物仍未变化，仅登记等价输入，不改写制作证据。"""
+        from .page_dependencies import component_needs_review
+
+        root = self._root(project_root)
+        with self._lock(root):
+            state, revision = self._read(root)
+            self._revision(root, expected_revision, revision)
+            component, run, _, snapshot = self._review_run(state, component_id)
+            self._load_program(ProjectLayout(root), self._component_program(state, component["spec"]))
+            self._run_artifact(run, "document")
+            self._run_artifact(run, "preview")
+            parameters = spec_sha256(state["style"]["parameters"])
+            if component_needs_review(state, component, parameters):
+                _capture_style_inputs(run, snapshot["style"])
+                component["equivalent_inputs_sha256"] = plan_inputs_sha256(state, component, parameters)
+                revision = self._write(root, state)["revision"]
+            return revision
 
     def publish_run(self, project_root, expected_revision, component_id, run):
         """在项目锁内校验候选并覆盖当前源文件和配套制作数据。"""
@@ -335,6 +399,7 @@ class ProjectStore:
             self._revision(root, expected_revision, revision)
             component = state["components"][component_id]
             layout = ProjectLayout(root, state["paths"])
+            self._load_program(layout, self._component_program(state, component["spec"]))
             document = layout.persistent(f"sources/{component_id}.pcraft")
             if Path(run["document"]) != document:
                 raise ProjectError("运行源文件路径与组件路径不同")
@@ -379,10 +444,10 @@ class ProjectStore:
         with self._lock(root):
             state, revision = self._read(root)
             self._revision(root, expected_revision, revision)
-            _, run, plan, snapshot = self._review_run(state, component_id)
+            _, run, plan, _ = self._review_run(state, component_id)
             if reference_id not in state["references"]:
                 raise ProjectError(f"未登记参考：{reference_id}")
-            nodes, rules = plan["nodes"], snapshot["style"]["rules"]
+            nodes, rules = plan["nodes"], state["style"]["rules"]
 
             def select_id(reference, artifact):
                 reference_crop = source_crop_key(reference)
@@ -503,7 +568,8 @@ class ProjectStore:
         with self._lock(root):
             state, revision = self._read(root)
             self._revision(root, expected_revision, revision)
-            self._review_run(state, component_id)
+            component, _, _, _ = self._review_run(state, component_id)
+            self._load_program(ProjectLayout(root), self._component_program(state, component["spec"]))
             plan = prepare_exports(str(root), state["paths"], state, component_id, exports)
             direct_sprites = {item["asset_id"] for item in plan["items"] if item["write_output"]
                               and item["output_path"] == f"{UNITY_SPRITES}/{item['asset_id']}.png"}
@@ -997,11 +1063,8 @@ class ProjectStore:
             expected_typography_sha = spec_sha256(state["typography"]) if state["typography"] is not None else None
             if state["typography_sha256"] != expected_typography_sha:
                 raise ProjectError(f"文字规范摘要不一致：{typography_path}；请通过文字规范工具更新")
-            for name, digest in state["document_hashes"].items():
-                if name not in layout.documents or _sha(layout.documents[name].read_bytes()) != digest:
-                    raise ProjectError(f"受管文档已被修改或缺失：{name}")
             if set(state["document_hashes"]) != set(layout.documents):
-                raise ProjectError("项目缺少受管文档摘要")
+                raise ProjectError("项目索引中的受管文档登记不完整")
             self._references(state, state["style"]["reference_ids"], "style.reference_ids")
             self._rule_references(state, state["style"]["rules"])
             self._validate_programs(layout, state["programs"])
@@ -1087,8 +1150,8 @@ class ProjectStore:
             expected = f"{layout.paths['programs']}/{key}.py"
             if program.get("id") != key or program.get("source_path") != expected:
                 raise ProjectError(f"程序路径或标识不一致：{key}")
-            if _sha(self._program_path(layout, expected).read_bytes()) != program["sha256"]:
-                raise ProjectError(f"程序源码已被手动修改，摘要不一致：{expected}")
+            if not isinstance(program.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", program["sha256"]):
+                raise ProjectError(f"程序源码摘要无效：{expected}")
 
     @staticmethod
     def _component_program(state, spec):
@@ -1127,7 +1190,8 @@ class ProjectStore:
         from .page_layouts import iter_page_preview_nodes
 
         data = deepcopy(state)
-        current_style_sha256 = style_sha256(data["style"])
+        parameters = spec_sha256(data["style"]["parameters"])
+        guidance = _guidance_sha256(data["style"])
 
         def matches_current_preview(component_id, run_id, sha256):
             component = data["components"][component_id]
@@ -1136,7 +1200,11 @@ class ProjectStore:
                         and latest["artifact_hashes"].get("preview") == sha256)
 
         for component_id, component in data["components"].items():
-            component["needs_review"] = component_needs_review(data, component, current_style_sha256)
+            component["needs_review"] = component_needs_review(data, component, parameters)
+            latest = component["latest_run"]
+            component["style_review"] = bool(latest and (
+                latest["guidance_sha256"] != guidance if "guidance_sha256" in latest
+                else latest["style_sha256"] != style_sha256(data["style"])))
             component["open_feedback_count"] = sum(
                 item["status"] == "open" and data["comparisons"][item["comparison_id"]]["component_id"] == component_id
                 for item in data.get("feedback", {}).values())
@@ -1197,7 +1265,8 @@ class ProjectStore:
         components = [f"# {state['name']}：当前组件与资产", "", "历史由 Git 管理。本文由工具生成。", ""]
         for key, component in self._context(Path('.'), state, '')["data"]["components"].items():
             components.extend([f"## {component['name']}（{key}）", "",
-                "需要复查：" + ("是" if component["needs_review"] else "否") + "。用户美术确认按项目记录处理。", "",
+                "需要复查：" + ("是" if component["needs_review"] else "否") + "。用户美术确认按项目记录处理。" +
+                ("风格规则或参考有变化，可复查外观。" if component["style_review"] else ""), "",
                 "```json", _json(component["spec"]), "```", ""])
             if component["latest_run"]:
                 run = component["latest_run"]

@@ -3,23 +3,28 @@
 from .comparisons import RUN_FIELDS
 from .component_usage import check_component_states
 from .page_layouts import iter_layout_nodes, iter_page_preview_nodes
-from .projects import ProjectError, spec_sha256, style_sha256
-from .production_design import asset_design_issue, design_issue
+from .projects import ProjectError, plan_inputs_sha256, spec_sha256, style_sha256
+from .production_design import asset_design_issue, design_issue, export_design, check_export_region
 
 
-def component_needs_review(state, component, current_style_sha256):
+def component_needs_review(state, component, parameters_sha256):
     latest = component["latest_run"]
+    if latest is None or design_issue(state, component["spec"].get("design")) is not None:
+        return True
     program = state["programs"][component["spec"]["program_id"]]
-    return (latest is None or design_issue(state, component["spec"].get("design")) is not None or
-            latest["style_sha256"] != current_style_sha256 or
-            latest["spec_sha256"] != spec_sha256(component["spec"]) or
-            latest.get("program_id") != program["id"] or latest.get("program_sha256") != program["sha256"])
+    parameters_match = (latest["parameters_sha256"] == parameters_sha256 if "parameters_sha256" in latest
+                        else latest["style_sha256"] == style_sha256(state["style"]))
+    if (parameters_match and latest["spec_sha256"] == spec_sha256(component["spec"]) and
+            latest["program_id"] == program["id"] and latest["program_sha256"] == program["sha256"]):
+        return False
+    return component.get("equivalent_inputs_sha256") != plan_inputs_sha256(state, component, parameters_sha256)
 
 
 def asset_source_issues(state):
     """检查当前图像记录的导出来源，不依赖原始产物继续存在。"""
-    current_style = style_sha256(state["style"])
+    parameters = spec_sha256(state["style"]["parameters"])
     issues = {}
+    review = {}
     for asset_id, asset in state["images"].items():
         provenance = asset["provenance"]
         if provenance["kind"] != "component_export":
@@ -28,6 +33,8 @@ def asset_source_issues(state):
         component_id = source["component_id"]
         component = state["components"].get(component_id)
         latest = component["latest_run"] if component is not None else None
+        if latest and component_id not in review:
+            review[component_id] = component_needs_review(state, component, parameters)
         latest_run_id = latest["run_id"] if latest is not None else None
         export_run_id = source["run"]["run_id"]
         design_problem = asset_design_issue(state, asset)
@@ -37,13 +44,24 @@ def asset_source_issues(state):
         elif latest is None or latest["status"] not in ("drawn", "verified"):
             reason = "component_has_no_successful_run"
             action = "先绘制组件，再重新导出资产"
-        elif component_needs_review(state, component, current_style):
+        elif review[component_id]:
             reason = "component_inputs_changed"
-            action = "先按当前输入重新绘制组件，再重新导出资产"
+            action = "调用 project_draw_component 核对当前计划。计划变化时重新绘制，再重新导出资产"
         elif (any(latest.get(key) != source["run"][key] for key in RUN_FIELDS) or
               latest.get("artifact_hashes") != source["artifact_hashes"]):
             reason = "export_run_changed"
             action = "从组件的当前产物重新导出资产"
+        elif "equivalent_inputs_sha256" in component:
+            # 同一画布和计划可对应不同图集裁区，收短样片要比较收短前的主体。
+            try:
+                design = export_design(component["spec"]["design"], asset_id)
+                content = provenance.get("source_geometry", asset["geometry"])["content_rect"]
+                check_export_region(design, provenance["region"], content, asset_id)
+            except ValueError as error:
+                reason = "export_design_changed"
+                action = f"{error}。请核对该资产的规格并重新导出"
+            else:
+                continue
         else:
             continue
         issues[asset_id] = {"asset_id": asset_id, "component_id": component_id, "reason": reason,
@@ -100,7 +118,7 @@ def page_dependencies(context):
     state = context["data"]
     asset_issues = asset_source_issues(state)
     components = {
-        key: {"asset_ids": [], "uses": [], "needs_review": component["needs_review"],
+        key: {"asset_ids": [], "uses": [], "needs_review": component["needs_review"], "style_review": component["style_review"],
               "latest_run_id": component["latest_run"]["run_id"] if component["latest_run"] is not None else None}
         for key, component in state["components"].items()
     }

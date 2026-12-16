@@ -28,7 +28,9 @@ codex plugin add smartui-photocraft@smartui-local
 
 绘制程序返回形状、像素和分组节点的制作计划。工具用 PhotoCraft 创建或更新 `.pcraft`，在保存重开后核对结果。如何为后续修改选择图层、定位属性和交接源文件，见[游戏 UI 组件的可编辑制作与交接](docs/editable-component-artwork.md)。
 
-更新时可用 `layers` 指定稳定节点 key，省略则更新全部。当前画布或节点结构变化需使用新组件 ID。项目程序是可信本机代码，独立进程不等同于安全沙箱。
+更新时可用 `layers` 指定稳定节点 key，省略则更新全部。图层可以改名并保留原 ID。画布尺寸、节点 key、类型、父级或顺序变化需使用新组件 ID。项目程序是可信本机代码，独立进程不等同于安全沙箱。
+
+仅修改风格规则或参考引用时，按用途复查外观即可。修改共用参数、组件规格或程序后，调用 `project_draw_component` 核对计划。计划与已验证产物相同且文件完整时，工具返回 `reused=true`，保留原运行和文件。操作细节见[原文件更新](docs/project-tools.md#原文件更新)。
 
 `photocraft_status` 查询实际 CLI 和版本，`photocraft_inspect_document` 检查源文件，`photocraft_preview` 返回原尺寸 PNG。项目接口见[项目工具说明](docs/project-tools.md)，制作计划见[绘制程序约定](docs/drawing-programs.md)，后端边界见[PhotoCraft 接口](docs/photocraft-contract.md)。
 
@@ -46,7 +48,7 @@ codex plugin add smartui-photocraft@smartui-local
 
 文字默认使用项目规范的固定字号。需要有限缩字时显式声明最小字号，工具先按可用空间换行，再按策略处理溢出；无法完整显示时明确报错。浏览器预览可显示内容框、可见边界、辅助线和基线，并报告几何与组件约定问题。`project_preview_layout_variants` 批量检查文案、画布和安全区组合，本机检查资料保存到 `.smartui/`，正式页面构建保存在项目资料目录的 `previews/`。
 
-`project_page_dependencies` 查询组件、图像、文字样式的页面使用位置及过期原因，`project_rebuild_pages` 集中重建指定页面。源组件变化而导出未更新时，先重新制作和导出再重建。接口见[项目工具说明](docs/project-tools.md)。
+`project_page_dependencies` 查询组件、图像、文字样式的页面使用位置及过期原因。按查询结果重新导出受影响的图素，再用 `project_rebuild_pages` 集中重建需要更新的页面。接口见[项目工具说明](docs/project-tools.md)。
 
 使用 `unity-integration` 定义并登记控件，在页面布局中以 `control` 节点引用控件。浏览器展开控件图文来预览，Unity CLI 的 `script run` 在目标 Editor 中运行插件随附的构建脚本，生成基础 Prefab、Prefab Variant 和包含嵌套实例的页面 Prefab。实际工程的保存重开、覆盖语义、对象引用及运行效果分别验收。接口、适配范围和工程接入条件见 [Unity 接入工具](docs/unity-tools.md)。
 

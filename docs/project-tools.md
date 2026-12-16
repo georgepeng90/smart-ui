@@ -62,7 +62,9 @@ Unity 工程仍以工程绝对路径作为 `project_root`。所有项目类型�
 
 Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固定输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`。交付给 Unity 的图元 PNG 写入调用者指定的 `Assets` 子目录。正式导出使用 `Assets/SmartUI/Sprites/<asset_id>.png` 时，该文件同时用作 Unity Sprite。业务项目人工维护的说明文档可按项目既有约定放在 `Docs/` 等目录。
 
-将 `smart-ui/` 及项目实际使用的交付文件纳入业务工程 Git。项目内路径以相对业务工程根目录的形式保存，使用 `/` 分隔；调用工具时可以用返回的绝对路径打开文件。项目引用的字体等必要资源也应能从业务工程取得。程序、组件、布局和资产按 ID 保存当前状态，历史变更通过 Git 查阅。受管 Markdown 展示项目摘要，通过工具更新结构化资料。
+将 `smart-ui/` 及项目实际使用的交付文件纳入业务工程 Git。项目内路径以相对业务工程根目录的形式保存，使用 `/` 分隔；调用工具时可以用返回的绝对路径打开文件。项目引用的字体等必要资源也应能从业务工程取得。程序、组件、布局和资产按 ID 保存当前状态，历史变更通过 Git 查阅。
+
+`style.md`、`components.md` 和 `typography.md` 由结构化资料生成。缺失或手改不会阻止读取项目，下一次写入项目资料时会重新生成，手改内容会被覆盖。人工说明请单独保存。首次创建项目仍会保护同名文件。
 
 项目写入时在 `smart-ui/.gitattributes` 确保 `* -text` 生效，避免 Git 转换换行后导致文件摘要不匹配。
 
@@ -90,6 +92,8 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 `project_save_program.source` 是完整 Python 源码。保存不执行源码，也不检查程序是否已定义可用的 build；`project_plan_component` 和 `project_draw_component` 都会执行程序并严格预检计划。需要先查看或诊断计划时使用独立预检入口，已明确的参数调整不要求重复调用两个入口。程序作为可信本机代码运行，独立进程与 60 秒超时不是安全沙箱。
 
+读取项目上下文时检查程序登记信息。读取程序、预检、绘制及正式导出时检查目标程序的实际源码，其他程序的缺失或外部改动不影响本次操作。若在外部修改了已登记的 Python 文件，先核对内容，再用 `project_save_program` 传入与磁盘字节一致的 UTF-8 源码，保留原换行符。工具拒绝用不同内容覆盖尚未登记的外部改动。
+
 通过 `project_update_ui_settings` 保存项目基础分辨率，并将[最小矩形程序](drawing-programs.md#最小程序示例)保存为 `flat-panel`。调用 `project_define_component` 时提供已登记的 `program_id` 和绘制所需的 `design`，再按程序填写其他参数。以下请求可定义一个 320 × 120 的面板。
 
 ```json
@@ -112,9 +116,14 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 `layers=["surface"]` 中的值是计划节点 key，不是显示名称或固定角色。可选择形状、像素图层或分组；选择分组只更新该分组自身属性，不隐式包含子树；需要修改子节点时，逐一列出它们的 key。工具比较新计划与上次实际计划，拒绝非目标节点及绘制内容的变化，因此任何参数都可能用于局部调整，前提是它只影响选中范围。
 
-已有源文件通过记录的原生整数 ID 定位。无论完整重画还是局部更新，当前画布和图层结构都必须匹配既有记录；改变尺寸或结构时暂用新组件 ID 创建变体。源文件被外部改动、源文件节点身份不符时直接报错。完整重画不能用来绕过结构检查。局部更新必须有已登记的 `plan.json` 及其摘要，供工具校验和比较。
+图层的 `name` 可以修改，局部修改时将所有改名图层的 key 放入 `layers`。工具用已登记的 `plan.json` 核对原文件，按原生整数 ID 更新，再用新计划核对候选文件。外部改动源文件或计划会阻止覆盖。画布尺寸、节点 key、类型、父级或顺序变化时使用新组件 ID 创建变体。
 
-风格摘要包含规则、共用参数和参考引用。上述内容变化后，组件需要重新检查。只更新风格说明或用户确认时，已有产物仍匹配原有绘制输入。能否只更新部分节点取决于新旧计划的实际差异。
+项目上下文与页面依赖查询分别显示两种状态。
+
+- `style_review` 提示规则或参考引用与制作时有差异。按用途复查外观，仍可直接使用原产物和页面。新建对照可关联当前规则 ID，原运行保留制作时的风格依据。
+- `needs_review` 表示组件缺少产物、设计规格待核对或绘制输入尚未核实。共用参数、规格或程序变化后，先核对设计规格，再调用 `project_draw_component`。读取项目、构建页面和导出 PNG 均不会执行绘制程序。
+
+当完整计划与上次已验证计划一致时，工具核对原文件、预览和输入快照的摘要，记录本次输入与原计划的对应关系。返回 `reused=true` 和原 `run_id`，无需启动 PhotoCraft。此时无需重新导出几何未变的有效图素。预览或输入快照缺失时会重新制作，已存在的文件摘要异常时会报错。实际制作成功返回 `reused=false`、新运行及保存重开结果。两种情况都应使用返回的最新 `revision`。独立预检 `project_plan_component` 只返回计划，不更新项目。
 
 ## 当前组件产物与诊断
 
@@ -409,7 +418,7 @@ HTML 可缩放，并可显示安全区、布局框、内容框、可见范围和
 
 `project_page_dependencies(project_root)` 返回当前 `revision`，并按 ID 列出 `components`、`assets`、`text_styles`、`unity_controls` 和 `pages`。组件列出正式导出的 `asset_ids`、直接引用组件的分组位置、当前运行及复查状态。`unity_controls` 列出正式页面直接引用各控件的位置。资产和文字样式包含控件内部的实际预览引用位置。未构建页面也纳入查询。每个页面给出 `not_built`、`stale` 或 `current` 状态及对应原因。过期的正式导出会报告来源组件、导出所用的运行、当前运行及需要执行的动作。
 
-`page_status` 和读取快照的结果分别给出 `matches_layout`、`matches_images`、`matches_typography`、`matches_sources`、`matches_component_usage` 和 `matches_unity_controls`。`matches_bindings` 表示图像与文字样式均匹配，`is_current` 要求各项均匹配。图像来源过期时，仍能读取此前的快照。重建引用这类资产的页面前，须按当前组件输入重画并重新导出，或在已有当前绘制结果时直接重新导出。只绑定 `spec.usage` 的分组可直接应用当前规格。
+`page_status` 和读取快照的结果分别给出 `matches_layout`、`matches_images`、`matches_typography`、`matches_sources`、`matches_component_usage` 和 `matches_unity_controls`。`matches_bindings` 表示图像与文字样式均匹配，`is_current` 要求各项均匹配。图像来源过期时，仍能读取此前的快照。`component_inputs_changed` 时用 `project_draw_component` 核对绘制计划。产生新运行或图集裁区、主体框变化时，按 `source_issue` 重新导出受影响资产。只绑定 `spec.usage` 的分组可直接应用当前规格。
 
 `project_rebuild_pages(project_root, expected_revision, layout_ids)` 接收非空且无重复的布局 ID 列表。工具先预检所有目标及其构建输入，再按指定顺序逐页发布。成功返回 `completed_layout_ids` 和当前 `revision`。预检失败时不会发布页面。渲染或发布中途失败时停止，错误报告给出失败页面、已完成页面、当前 revision 及原因，便于修正后从对应页面继续。
 

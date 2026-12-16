@@ -179,6 +179,22 @@ def test_editing_style_description_preserves_the_current_artifact_and_comparison
     assert give_feedback(store, comparison)["feedback"]["applies_to_current_run"]
 
 
+def test_new_comparison_can_record_feedback_against_updated_rules_without_redrawing(project):
+    store, context = project
+    root = context["project_root"]
+    previous = context["data"]["components"]["sample"]["latest_run"]
+    style = context["data"]["style"]
+    rule = {"id": "contrast", "description": "描边和主体有足够亮度差"}
+    updated = store.update_style(root, context["revision"], "", [rule], style["parameters"], ["guide"])
+    result = compare(store, updated)
+    comparison = result["comparison"]
+    assert comparison["is_current"] and comparison["rule_ids"] == ["contrast"]
+    assert comparison["run"]["style_sha256"] == previous["style_sha256"]
+    feedback = store.record_feedback(root, result["revision"], comparison["id"], OBSERVATION, SUGGESTION,
+                                     ["outline"], ["contrast"])
+    assert feedback["feedback"]["applies_to_current_run"]
+
+
 @pytest.mark.parametrize("changed", ["program", "style"])
 def test_feedback_stays_open_until_explicit_review_after_current_inputs_change(project, changed):
     store, context = project

@@ -12,6 +12,7 @@ from PIL import Image
 
 from smartui_mcp.projects import ProjectError, ProjectStore, spec_sha256, style_sha256
 from smartui_mcp.unity import DOCUMENT, REGISTRY, UnityStore
+from smartui_mcp.unity_builds import UnityBuildStore
 from smartui_mcp.layout import ProjectLayout
 from test_compositions import text_node
 
@@ -253,24 +254,95 @@ def test_invalid_instance_overrides_leave_persisted_handoff_unchanged(project, r
     assert persistent_files(root) == before
 
 
-@pytest.mark.parametrize("fault, match", [
-    ("schema", "schema_version=1"),
-    ("document", "受管文档已被修改"),
-])
-def test_unknown_registry_schema_and_edited_document_are_rejected(project, registered_button, fault, match):
+def test_unknown_registry_schema_is_rejected(project, registered_button):
     root, _, store = project
-    if fault == "schema":
-        path = ProjectLayout(root).persistent(REGISTRY)
-        payload = json.loads(path.read_bytes())
-        payload["schema_version"] = 2
-        path.write_text(json.dumps(payload), encoding="utf-8")
-    else:
-        (ProjectLayout(root).persistent(DOCUMENT)).write_text("手工编辑的文档", encoding="utf-8")
+    path = ProjectLayout(root).persistent(REGISTRY)
+    payload = json.loads(path.read_bytes())
+    payload["schema_version"] = 2
+    path.write_text(json.dumps(payload), encoding="utf-8")
     before = persistent_files(root)
-    with pytest.raises(ProjectError, match=match):
+    with pytest.raises(ProjectError, match="schema_version=1"):
         store.context(str(root))
-    with pytest.raises(ProjectError, match=match):
+    with pytest.raises(ProjectError, match="schema_version=1"):
         store.define_control(str(root), registered_button["revision"], "button", button_definition())
+    assert persistent_files(root) == before
+
+
+@pytest.mark.parametrize("fault", ["modified", "missing"])
+def test_reading_catalog_does_not_require_generated_document(project, registered_button, fault):
+    root, _, store = project
+    path = ProjectLayout(root).persistent(DOCUMENT)
+    if fault == "modified":
+        path.write_text("手工编辑的文档", encoding="utf-8")
+    else:
+        path.unlink()
+    before = persistent_files(root)
+    revision = registered_button["revision"]
+    assert store.context(str(root))["revision"] == revision
+    assert UnityBuildStore(store).context(str(root))["registry_revision"] == revision
+    assert "button" in store.search_reusable(str(root), "button")["controls"]
+    assert persistent_files(root) == before
+
+    definition = button_definition() | {"description": "更明确的使用说明"}
+    updated = store.define_control(str(root), revision, "button", definition)
+    document = path.read_bytes()
+    assert definition["description"].encode() in document
+    assert "手工编辑的文档".encode() not in document
+    assert store.context(str(root))["revision"] == updated["revision"]
+    registry = json.loads(ProjectLayout(root).persistent(REGISTRY).read_bytes())
+    assert registry["document_sha256"] == hashlib.sha256(document).hexdigest()
+
+
+def test_first_catalog_write_protects_an_existing_unregistered_document(project):
+    root, _, store = project
+    path = ProjectLayout(root).persistent(DOCUMENT)
+    path.write_text("未登记的文档", encoding="utf-8")
+    before = persistent_files(root)
+    assert store.context(str(root))["revision"] is None
+    with pytest.raises(ProjectError, match="Unity 目录文档未登记，不能覆盖"):
+        store.define_control(str(root), None, "button", button_definition())
+    assert persistent_files(root) == before
+
+
+@pytest.mark.parametrize("fault, match", [
+    ("modified", "接入清单摘要不一致.*menu.json"),
+    ("missing", "无法读取接入清单.*menu.json"),
+])
+def test_only_overwriting_selected_handoff_requires_its_existing_manifest(project, registered_button, fault, match):
+    root, _, store = project
+    request = handoff_request()
+    menu = store.prepare_handoff(str(root), registered_button["revision"], "menu", request)
+    path = Path(menu["handoff_path"])
+    if fault == "modified":
+        path.write_bytes(b"Modified manifest")
+    else:
+        path.unlink()
+    before = persistent_files(root)
+    revision = menu["revision"]
+    assert store.context(str(root))["revision"] == revision
+    assert UnityBuildStore(store).context(str(root))["registry_revision"] == revision
+    assert persistent_files(root) == before
+
+    updated = store.define_control(str(root), revision, "button", button_definition())
+    other = store.prepare_handoff(str(root), updated["revision"], "other", request)
+    repeated = store.prepare_handoff(str(root), other["revision"], "other", request)
+    assert repeated["page_changes"] == {"home": "unchanged", "shop": "unchanged"}
+    after = persistent_files(root)
+    relative = path.relative_to(root)
+    assert after.get(relative) == before.get(relative)
+    with pytest.raises(ProjectError, match=match):
+        store.prepare_handoff(str(root), repeated["revision"], "menu", request)
+    assert persistent_files(root) == after
+
+
+def test_first_handoff_write_protects_an_existing_unregistered_manifest(project, registered_button):
+    root, _, store = project
+    path = ProjectLayout(root).persistent("unity/handoffs/menu.json")
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"Unregistered manifest")
+    before = persistent_files(root)
+    with pytest.raises(ProjectError, match="未登记的接入清单已存在，不能覆盖"):
+        store.prepare_handoff(str(root), registered_button["revision"], "menu", handoff_request())
     assert persistent_files(root) == before
 
 

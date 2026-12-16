@@ -12,7 +12,7 @@ import pytest
 from smartui_mcp.exports import _signature, prepare_exports, publish_exports
 from smartui_mcp.image_assets import register_image_file, verify_image_record
 from smartui_mcp.layout import ProjectLayout
-from smartui_mcp.projects import spec_sha256
+from smartui_mcp.projects import spec_sha256, style_sha256
 from smartui_mcp.production_design import asset_design_issue
 from smartui_mcp.slicing import image_patches
 
@@ -23,18 +23,20 @@ def fixture(tmp_path):
     with Image.new("RGBA", (12, 10), (20, 40, 60, 100)) as image:
         image.putpixel((3, 2), (200, 100, 20, 255))
         image.save(source)
-    run = {"run_id": "run-one", "status": "verified", "style_sha256": "3" * 64,
+    style = {"rules": [], "parameters": {}, "reference_ids": []}
+    run = {"run_id": "run-one", "status": "verified", "style_sha256": style_sha256(style),
            "spec_sha256": "1" * 64, "program_id": "buttons",
            "program_sha256": "2" * 64, "preview": str(source),
            "artifact_hashes": {"preview": hashlib.sha256(source.read_bytes()).hexdigest()}}
     reference = {"width": 64, "height": 48}
     sprite = {"x": 2, "y": 1, "width": 6, "height": 4, "basis": "按钮规范要求主体 6×4，四边各外扩一像素",
               "outsets": {"left": 1, "right": 1, "top": 1, "bottom": 1}}
-    spec = {"design": {"sprites": {key: deepcopy(sprite) for key in ("button-normal", "short", "second")},
+    spec = {"program_id": "buttons", "design": {"sprites": {key: deepcopy(sprite) for key in ("button-normal", "short", "second")},
                        "reference_size": reference}}
     run["spec_sha256"] = spec_sha256(spec)
     state = {"components": {"button": {"latest_run": run, "spec": spec}}, "images": {}, "exports": {},
-             "ui_settings": {"reference_size": reference}}
+             "ui_settings": {"reference_size": reference}, "style": style,
+             "programs": {"buttons": {"id": "buttons", "sha256": run["program_sha256"]}}}
     item = {"asset_id": "button-normal", "name": "普通按钮", "output_path": "smart-ui/exports/ui/button.png",
             "region": {"x": 2, "y": 1, "width": 8, "height": 6}, "state": "normal", "purpose": "按钮背景",
             "geometry": {"mode": "stretch", "content_rect": {"x": 1, "y": 1, "width": 6, "height": 4}}}
@@ -406,6 +408,19 @@ def test_existing_identity_and_target_ownership_are_stable(tmp_path):
     other["asset_id"] = "other"
     with pytest.raises(ValueError, match="其他资产"):
         prepare(tmp_path, state, other)
+
+
+def test_unrelated_export_directory_is_not_a_dependency_of_a_different_output(tmp_path):
+    state, item, _ = fixture(tmp_path)
+    save_state(state, publish_exports(prepare(tmp_path, state, item)))
+    original = tmp_path / item["output_path"]
+    original.rename(original.with_suffix(".bak"))
+    original.mkdir()
+    other = item | {"asset_id": "second", "output_path": "smart-ui/exports/other.png"}
+    save_state(state, publish_exports(prepare(tmp_path, state, other)))
+    assert (tmp_path / other["output_path"]).is_file()
+    with pytest.raises(ValueError, match="不是文件"):
+        prepare(tmp_path, state, item)
 
 
 def test_publish_rechecks_all_targets_before_writing(tmp_path):

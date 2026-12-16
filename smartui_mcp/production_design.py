@@ -165,6 +165,6 @@ def asset_design_issue(state, asset):
     design = provenance.get("design")
     if design is None:
         return (f"缺少已核验的 1× 设计规格。已有裁区为 {provenance['region']}，"
-                f"PNG 为 {asset['width']}×{asset['height']}，请登记 spec.design 后重新绘制并导出")
+                f"PNG 为 {asset['width']}×{asset['height']}，请核对 spec.design 和当前计划后重新导出")
     problem = design_issue(state, design, exported=True)
-    return f"{problem}，请核对 1× 规格，重新绘制并导出" if problem else None
+    return f"{problem}，请核对 1× 规格和当前计划后重新导出" if problem else None

@@ -160,14 +160,15 @@ def test_changed_font_requires_explicit_norm_update(typed_project):
     assert store.build_layout(str(root), updated["revision"], "screen")["matches_typography"]
 
 
-def test_typography_document_manual_edit_is_not_overwritten(typed_project):
+def test_update_typography_regenerates_the_derived_document(typed_project):
     store, context = typed_project
     root = Path(context["project_root"])
-    (root / "smart-ui/docs/typography.md").write_text("用户手工资料", encoding="utf-8")
-    before = persistent_bytes(root)
-    with pytest.raises(ProjectError, match="受管文档"):
-        store.update_typography(str(root), context["revision"], context["data"]["typography"])
-    assert persistent_bytes(root) == before
+    document = root / "smart-ui/docs/typography.md"
+    expected = document.read_bytes()
+    document.write_bytes(b"changed")
+    updated = store.update_typography(str(root), context["revision"], context["data"]["typography"])
+    assert updated["revision"] == context["revision"]
+    assert document.read_bytes() == expected
 
 
 def test_norm_file_must_match_the_published_index(typed_project):

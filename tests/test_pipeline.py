@@ -7,22 +7,24 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from smartui_mcp.client import PhotoCraftCapabilityError, PhotoCraftClient
 from smartui_mcp.photocraft import apply_plan, editable_parts, read_document
 from smartui_mcp.pipeline import draw_component, plan_component
 from smartui_mcp.projects import ProjectError, ProjectStore
+from test_component_usage import usage
 
 
 PROGRAM = '''
 def build(parameters, spec, component_id):
     return {"schema_version": 1, "width": spec["width"], "height": spec["height"], "nodes": [
-        {"key": "assembly", "name": "组件分组", "kind": "group", "parent": "root",
+        {"key": "assembly", "name": spec.get("assembly_name", "组件分组"), "kind": "group", "parent": "root",
          "properties": {"opacity": spec.get("group_opacity", 1)}},
-        {"key": "ink", "name": "主体", "kind": "shape", "parent": "assembly", "shape": {
+        {"key": "ink", "name": spec.get("ink_name", "主体"), "kind": "shape", "parent": "assembly", "shape": {
             "kind": "roundedRect", "rect": [5, 5, 80, 50], "radii": spec.get("radius", 5),
             "fill": parameters["color"]}},
-        {"key": "detail", "name": "细节", "kind": "shape", "parent": "assembly",
+        {"key": "detail", "name": spec.get("detail_name", "细节"), "kind": "shape", "parent": "assembly",
          "properties": {"visible": spec.get("detail_visible", True)}, "shape": {
             "kind": "ellipse", "rect": [12, 12, 10, 10], "fill": spec.get("detail_color", "#abcdef")}}
     ]}
@@ -197,6 +199,153 @@ def test_local_update_after_project_move_preserves_ids_and_other_nodes(project):
     assert Path(latest["plan_path"]).is_relative_to(moved)
 
 
+def _export_item(asset_id, width=96, x=0):
+    rect = {"x": 0, "y": 0, "width": width, "height": 64}
+    return {"asset_id": asset_id, "name": asset_id, "output_path": f"smart-ui/exports/{asset_id}.png",
+            "region": rect | {"x": x}, "state": "normal", "purpose": "样片",
+            "geometry": {"mode": "contain", "content_rect": rect}}
+
+
+def test_same_plan_reuses_verified_artifacts_and_export_until_real_change(project, usage):
+    store, context = project
+    root = context["project_root"]
+    context = record_source(store, context)
+    old = context["data"]["components"]["sample"]["latest_run"]
+    item = _export_item("button")
+    exported = store.export_assets(root, context["revision"], "sample", [item])
+    files = [Path(old[key]) for key in old["artifact_hashes"]] + [
+        Path(root) / item["output_path"], Path(exported["export"]["manifest"]["path"])]
+    original = [(path.read_bytes(), path.stat().st_mtime_ns) for path in files]
+    page = store.save_layout(root, exported["revision"], "menu", "菜单", 400, 160, "#ffffff", [
+        {"kind": "image", "asset_id": "button", "id": "action", "width": 96, "height": 64, "x": 0, "y": 0}])
+    built = store.build_layout(root, page["revision"], "menu")
+
+    def check_reuse(updated):
+        assert not store.get_page_build(root, "menu")["is_current"]
+        with pytest.raises(ValueError, match="核对计划"):
+            store.export_assets(root, updated["revision"], "sample", [item])
+        result = draw_component(root, updated["revision"], "sample", client=UnusedClient(), store=store)
+        assert result["reused"] and result["run_id"] == old["run_id"]
+        current = store.context(root)
+        assert result["revision"] == current["revision"]
+        assert current["data"]["components"]["sample"]["latest_run"] == old
+        assert store.get_page_build(root, "menu")["is_current"]
+        assert store.page_dependencies(root)["assets"]["button"]["source_issue"] is None
+        assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in files] == original
+        return current
+
+    updated = store.update_style(root, built["revision"], "", [], {"color": "#123456", "icon_radius": 7}, [])
+    current = check_reuse(updated)
+    current = check_reuse(change_spec(store, current, {"usage": usage}))
+    current = check_reuse(store.save_program(root, current["revision"], "drawing", "组件程序", "", PROGRAM + "\n# 说明\n"))
+    again = draw_component(root, current["revision"], "sample", ["ink"], client=UnusedClient(), store=store)
+    assert again["reused"] and again["revision"] == current["revision"]
+    changed = change_spec(store, current, {"radius": 9})
+    assert changed["data"]["components"]["sample"]["needs_review"]
+    result = draw_component(root, changed["revision"], "sample", ["ink"], store=store)
+    assert not result["reused"] and result["run_id"] != old["run_id"]
+    assert store.page_dependencies(root)["assets"]["button"]["source_issue"]["reason"] == "export_run_changed"
+    assert "equivalent_inputs_sha256" not in store.context(root)["data"]["components"]["sample"]
+    store.export_assets(root, result["revision"], "sample", [item])
+    assert store.page_dependencies(root)["assets"]["button"]["source_issue"] is None
+
+
+@pytest.mark.parametrize("field", ["preview", "style_snapshot_path"])
+def test_reuse_rejects_modified_artifacts(project, field):
+    store, context = project
+    context = change_spec(store, record_source(store, context), {"note": "仅作说明"})
+    old = context["data"]["components"]["sample"]["latest_run"]
+    Path(old[field]).write_bytes(b"changed")
+    assert_preflight_rejected(store, context, f"{field}.*SHA-256")
+
+
+def test_missing_preview_can_be_regenerated_without_changing_the_plan(project):
+    store, context = project
+    context = record_source(store, context)
+    old = context["data"]["components"]["sample"]["latest_run"]
+    preview = Path(old["preview"])
+    original = preview.read_bytes()
+    preview.unlink()
+    result = draw_component(context["project_root"], context["revision"], "sample", store=store)
+    assert not result["reused"] and result["run_id"] != old["run_id"]
+    assert preview.read_bytes() == original
+
+
+@pytest.mark.parametrize("change", ["revision", "program"])
+def test_same_plan_rechecks_inputs_before_accepting_reuse(project, monkeypatch, change):
+    from smartui_mcp import pipeline
+
+    store, context = project
+    context = change_spec(store, record_source(store, context), {"note": "仅作说明"})
+    root = context["project_root"]
+    run_program = pipeline.run_program
+
+    def concurrent_change(*args):
+        plan = run_program(*args)
+        if change == "revision":
+            change_spec(store, context, {"radius": 8})
+        else:
+            (Path(root) / "smart-ui/programs/drawing.py").write_bytes(b"# changed")
+        return plan
+
+    monkeypatch.setattr(pipeline, "run_program", concurrent_change)
+    with pytest.raises(ProjectError, match="revision" if change == "revision" else "drawing.py"):
+        draw_component(root, context["revision"], "sample", store=store, client=UnusedClient())
+    assert store.context(root)["data"]["components"]["sample"]["needs_review"]
+
+
+def test_same_plan_requires_reexport_only_for_changed_atlas_regions(project):
+    store, context = project
+    root = context["project_root"]
+    sprite = {"x": 0, "y": 0, "width": 32, "height": 64, "basis": "同一图集的两个状态"}
+    sprites = {"left": sprite, "right": sprite | {"x": 64}}
+    context = change_spec(store, context, {"design": {"sprites": sprites}})
+    context = record_source(store, context)
+    store.export_assets(root, context["revision"], "sample", [_export_item("left", 32), _export_item("right", 32, 64)])
+    changed = {"left": sprite | {"x": 1}, "right": sprites["right"]}
+    updated = change_spec(store, store.context(root), {"design": {"sprites": changed}})
+    result = draw_component(root, updated["revision"], "sample", store=store, client=UnusedClient())
+    assert result["reused"]
+    assets = store.page_dependencies(root)["assets"]
+    assert assets["left"]["source_issue"]["reason"] == "export_design_changed"
+    assert assets["right"]["source_issue"] is None
+    store.export_assets(root, result["revision"], "sample", [_export_item("left", 32, 1)])
+    assert all(not asset["source_issue"] for asset in store.page_dependencies(root)["assets"].values())
+
+
+@pytest.mark.parametrize("key, layers", [
+    ("ink", None),
+    ("ink", ["ink"]),
+    ("assembly", ["assembly"]),
+], ids=["full-shape", "local-shape", "local-group"])
+def test_update_can_rename_layer_without_changing_its_identity(project, key, layers):
+    store, context = project
+    context = record_source(store, context)
+    old = context["data"]["components"]["sample"]["latest_run"]
+    before = read_document(old["document"])
+    with Image.open(old["preview"]) as image:
+        old_pixels = image.convert("RGBA").tobytes()
+
+    new_name = "新图层名称"
+    context = change_spec(store, context, {f"{key}_name": new_name})
+    root = context["project_root"]
+    result = draw_component(root, context["revision"], "sample", layers, store=store)
+
+    latest = store.context(root)["data"]["components"]["sample"]["latest_run"]
+    assert latest["layer_ids"] == old["layer_ids"]
+    native_id = latest["layer_ids"][key]
+    assert type(native_id) is int
+    after = read_document(latest["document"])
+    expected_layers = []
+    for node in before["nodes"]:
+        expected_layers.append(node["manifest"] | {"name": new_name} if node["id"] == native_id else node["manifest"])
+    assert [node["manifest"] for node in after["nodes"]] == expected_layers
+    assert after["document_state"] == before["document_state"]
+    with Image.open(latest["preview"]) as image:
+        assert image.convert("RGBA").tobytes() == old_pixels
+    assert all(result["verification"].values())
+
+
 @pytest.mark.parametrize("layers", [None, ["ink"]])
 def test_external_source_change_refuses_before_backend(project, layers):
     store, context = project
@@ -216,7 +365,12 @@ def test_local_edit_requires_successful_source(project):
     assert_preflight_rejected(*project, "尚无源文件", ["ink"])
 
 
-@pytest.mark.parametrize("changes", [{"detail_color": "#111111"}, {"detail_visible": False}, {"group_opacity": .5}])
+@pytest.mark.parametrize("changes", [
+    {"detail_color": "#111111"},
+    {"detail_visible": False},
+    {"detail_name": "新细节"},
+    {"group_opacity": .5},
+])
 def test_local_edit_cannot_change_unselected_nodes(project, changes):
     store, context = project
     context = change_spec(store, record_source(store, context), changes)
@@ -231,12 +385,18 @@ def test_update_cannot_change_canvas(project, changes):
     assert_preflight_rejected(store, context, "不能改变画布或图层结构", ["ink"])
 
 
-def test_update_cannot_change_structure(project):
+@pytest.mark.parametrize("change", [
+    'plan["nodes"][1]["key"] = "body"',
+    'plan["nodes"][1] = {"key": "ink", "name": "主体", "kind": "group", "parent": "assembly"}',
+    'plan["nodes"][1]["parent"] = "root"',
+    'plan["nodes"][1:] = reversed(plan["nodes"][1:])',
+], ids=["key", "kind", "parent", "order"])
+def test_update_cannot_change_structure(project, change):
     store, context = project
     context = record_source(store, context)
-    source = PROGRAM.replace('"parent": "assembly"', '"parent": "root"')
-    context = store.save_program(context["project_root"], context["revision"], "drawing", "修改归属", "", source)
-    assert_preflight_rejected(store, context, "不能改变画布或图层结构", ["ink", "detail"])
+    source = PROGRAM.replace("    return {", "    plan = {", 1) + f"    {change}\n    return plan\n"
+    context = store.save_program(context["project_root"], context["revision"], "drawing", "修改图层结构", "", source)
+    assert_preflight_rejected(store, context, "不能改变画布或图层结构")
 
 
 def test_tampered_plan_refuses_before_backend(project):

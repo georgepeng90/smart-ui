@@ -85,8 +85,39 @@ def test_changed_project_resolution_and_old_artwork_require_explicit_design(proj
         store.export_assets(root, draft["revision"], "sample", [export_item()])
     updated_design = {key: value for key, value in spec["design"].items() if key != "reference_size"}
     updated = store.define_component(root, draft["revision"], "sample", "按钮", {**spec, "design": updated_design})
-    with pytest.raises(ValueError, match="请按已登记的 1× 规格重新绘制"):
+    with pytest.raises(ValueError, match="绘制输入已变化.*核对计划"):
         store.export_assets(root, updated["revision"], "sample", [export_item()])
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_unrelated_program_is_not_read_during_plan_or_export(project, missing, monkeypatch):
+    store, context = project
+    root = context["project_root"]
+    updated = store.save_program(root, context["revision"], "unused", "未使用程序", "", "x = 1")
+    unrelated = Path(root) / "smart-ui/programs/unused.py"
+    if missing:
+        unrelated.unlink()
+    else:
+        unrelated.write_bytes(b"x = 2")
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def track(path):
+        if path.suffix == ".py":
+            reads.append(path.name)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", track)
+    assert plan_component(root, "sample", store=store)["program_id"] == "drawing"
+    assert reads == ["drawing.py"]
+    exported = store.export_assets(root, updated["revision"], "sample", [export_item()])
+    assert store.get_image(root, "button")["revision"] == exported["revision"]
+    assert "unused.py" not in reads
+    with pytest.raises(ProjectError, match="unused.py"):
+        store.get_program(root, "unused")
+    (Path(root) / "smart-ui/programs/drawing.py").write_bytes(b"x = 3")
+    with pytest.raises(ProjectError, match="drawing.py"):
+        store.export_assets(root, exported["revision"], "sample", [export_item()])
 
 
 @pytest.mark.parametrize("custom_fields, detail", [

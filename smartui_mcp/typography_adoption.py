@@ -69,6 +69,8 @@ def _read_legacy(store, layout):
     store._references(state, state["style"]["reference_ids"], "style.reference_ids")
     store._rule_references(state, state["style"]["rules"])
     store._validate_programs(layout, state["programs"])
+    for program in state["programs"].values():
+        store._load_program(layout, program)
     for component in state["components"].values():
         store._component_program(state, component["spec"])
     for key, page in state["layouts"].items():
