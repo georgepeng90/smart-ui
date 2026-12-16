@@ -177,7 +177,7 @@ class UnityStore:
         return result
 
     @staticmethod
-    def _prefab_issues(root, registry, effective, *, written_controls=()):
+    def _prefab_issues(root, registry, effective, control_ids, *, written_controls=()):
         issues = {}
         checked = set()
 
@@ -205,8 +205,6 @@ class UnityStore:
                     if dependency in issues:
                         raise ProjectError(f"依赖控件 {dependency} 未就绪：{issues[dependency]['message']}")
                     target = registry["controls"][dependency]["prefab"]
-                    if target is None:
-                        raise ProjectError(f"引用的控件 {dependency} 尚未登记预制体")
                     expected_sources.append(target["file"]["guid"])
                 if sorted(expected_sources) != prefab["file"]["source_guids"]:
                     raise ProjectError("基础或嵌套控件的 GUID 与登记的源预制体连接不一致")
@@ -216,14 +214,14 @@ class UnityStore:
                 # 目录检查显式列出错误；交付入口会拒绝任何未就绪控件。
                 issues[key] = {"code": "prefab_invalid", "message": str(error)}
 
-        for key in registry["controls"]:
+        for key in control_ids:
             check(key)
         return issues
 
     def _context(self, root, source, source_revision, registry, revision):
         from .page_layouts import iter_layout_nodes
         effective = self._effective(registry, source)
-        issues = self._prefab_issues(root, registry, effective)
+        issues = self._prefab_issues(root, registry, effective, registry["controls"])
         controls = {}
         for key, record in registry["controls"].items():
             uses = [{"kind": "control", "control_id": other}
@@ -297,18 +295,10 @@ class UnityStore:
             previous = registry["controls"].get(control_id)
             registry["controls"][control_id] = {"definition": definition,
                 "prefab": previous["prefab"] if previous is not None else None}
-            self._effective(registry, source)
             from .unity_builds import read_construction
-            from .unity_recipes import resolve_recipes
-            from .page_layouts import resolve_definition
+            from .unity_recipes import validate_control_update
             construction, _ = read_construction(root)
-            source["unity_controls"] = resolve_recipes(
-                {key: item["definition"] for key, item in registry["controls"].items()}, construction["recipes"], source)
-            for key, page in source["layouts"].items():
-                try:
-                    resolve_definition(source, page["definition"])
-                except ValueError as error:
-                    raise ProjectError(f"控件接口修改使页面 {key} 无效：{error}") from error
+            validate_control_update(source, registry, construction["recipes"], control_id)
             return self._write(root, source, source_revision, registry)
 
     def register_prefab(self, project_root, expected_revision, control_id, path, guid, slot_bindings):
@@ -325,15 +315,12 @@ class UnityStore:
             dependencies = list(definition["dependencies"])
             if definition["base_control_id"] is not None:
                 dependencies.append(definition["base_control_id"])
-            issues = self._prefab_issues(root, registry, effective)
+            issues = self._prefab_issues(root, registry, effective, dependencies)
             source_guids = []
             for dependency in dependencies:
                 if dependency in issues:
                     raise ProjectError(f"请先处理依赖控件 {dependency}：{issues[dependency]['message']}")
                 prefab = registry["controls"][dependency]["prefab"]
-                if prefab is None:
-                    raise ProjectError(f"请先登记依赖控件 {dependency} 的预制体")
-                verify_prefab(root, prefab["file"])
                 source_guids.append(prefab["file"]["guid"])
             file = inspect_prefab(root, path, guid, slot_bindings, source_guids)
             for other, item in registry["controls"].items():
@@ -350,7 +337,7 @@ class UnityStore:
         if expected != current or (expected is not None and not isinstance(expected, str)):
             raise ProjectError("Unity 登记 revision 冲突，请重新读取控件目录；未启用时使用 null")
 
-    def _write(self, root, source, source_revision, registry, artifacts=None):
+    def _write(self, root, source, source_revision, registry, artifacts=None, *, include_catalog=True):
         layout = ProjectLayout(root)
         registry_path = layout.persistent(REGISTRY)
         document_path = layout.persistent(DOCUMENT)
@@ -360,7 +347,9 @@ class UnityStore:
         document = self._render(registry, effective).encode("utf-8")
         registry["document_sha256"] = _sha(document)
         payload = (_json(registry) + "\n").encode("utf-8")
-        result = self._context(root, source, source_revision, registry, spec_sha256(registry))
+        revision = spec_sha256(registry)
+        result = (self._context(root, source, source_revision, registry, revision) if include_catalog
+                  else {"project_root": str(root), "revision": revision, "source_revision": source_revision})
         files = dict(artifacts or {})
         files[document_path] = document
         files[registry_path] = payload
@@ -409,19 +398,13 @@ class UnityStore:
             lines += ["", "使用位置来自控件依赖和交付计划，不表示对应 Unity 页面已生成。", ""]
         return "\n".join(lines) + "\n"
 
-    def _sources(self, root, definitions, source, extra_assets):
+    def _sources(self, root, source, assets, styles, components):
         from .image_assets import verify_image_record
         from .page_dependencies import asset_source_issues, component_needs_review
         from .typography import resolve_style, validate_font
 
-        assets = set(extra_assets)
-        styles, components = set(), set()
-        for definition in definitions:
-            assets.update(_asset_ids(definition))
-            styles.update(definition["text_style_ids"])
-            components.update(definition["source_component_ids"])
         layout = ProjectLayout(root)
-        image_issues = asset_source_issues(source)
+        image_issues = asset_source_issues(source, asset_ids=assets)
         images, typography, component_inputs = {}, {}, {}
         for key in sorted(assets):
             if key not in source["images"]:
@@ -435,9 +418,10 @@ class UnityStore:
             images[key]["path"] = layout.relative(record["path"])
             if "geometry" in record:
                 images[key]["geometry"] = deepcopy(record["geometry"])
+        fonts = {}
         for key in sorted(styles):
             style = resolve_style(source["typography"], key)
-            validate_font(style["font_path"], style["font_sha256"], label=f"Unity 文字角色 {key}")
+            validate_font(style["font_path"], style["font_sha256"], label=f"Unity 文字角色 {key}", cache=fonts)
             typography[key] = deepcopy(style)
             typography[key]["font_path"] = layout.relative(style["font_path"])
         for key in sorted(components):
@@ -446,6 +430,7 @@ class UnityStore:
                 raise ProjectError(f"来源组件 {key} 尚未按当前输入制作，请先完成制作与导出")
             for field in ("document", "preview", "plan_path", "style_snapshot_path"):
                 layout.require_persistent_input(component["latest_run"][field], f"Unity 来源组件 {key}/{field}")
+            for field in ("document", "preview"):
                 ProjectStore._run_artifact(component["latest_run"], field)
             self.projects._review_run(source, key)
             component_inputs[key] = {"spec_sha256": spec_sha256(component["spec"]),
@@ -471,7 +456,7 @@ class UnityStore:
             request = validate_handoff(request, effective, source)
             selected = {node["control_id"] for page in request["pages"] for node in page["instances"]}
             closure = _closure(selected, registry["controls"])
-            issues = self._prefab_issues(root, registry, effective)
+            issues = self._prefab_issues(root, registry, effective, closure)
             for key in closure:
                 if key in issues:
                     raise ProjectError(f"无法准备接入，控件 {key}：{issues[key]['message']}")
@@ -482,10 +467,15 @@ class UnityStore:
             all_assets, all_styles, all_components = {}, {}, {}
             for page in request["pages"]:
                 page_keys = _closure({node["control_id"] for node in page["instances"]}, registry["controls"])
-                extra_assets = {value for node in page["instances"] for parameter, value in node["parameters"].items()
-                                if effective[node["control_id"]]["parameters"][parameter]["value_type"] == "asset_id"}
+                assets = {value for node in page["instances"] for parameter, value in node["parameters"].items()
+                          if effective[node["control_id"]]["parameters"][parameter]["value_type"] == "asset_id"}
+                styles, components = set(), set()
+                for key in page_keys:
+                    assets.update(_asset_ids(effective[key]))
+                    styles.update(effective[key]["text_style_ids"])
+                    components.update(effective[key]["source_component_ids"])
                 try:
-                    resources = self._sources(root, [effective[key] for key in page_keys], source, extra_assets)
+                    resources = self._sources(root, source, assets, styles, components)
                 except (ValueError, OSError) as error:
                     raise ProjectError(f"页面 {page['id']} 的来源未就绪：{error}") from error
                 all_assets.update(resources["assets"])

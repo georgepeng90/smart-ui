@@ -148,7 +148,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
                     "reused": True, "run_id": latest["run_id"], "document": str(document),
                     "preview": latest["preview"], "program_id": program["id"], "program_sha256": program["sha256"]}
         before = read_document(document)
-        _check_identity(before, previous_plan, latest["layer_ids"])
+        old_nodes = _check_identity(before, previous_plan, latest["layer_ids"])
     elif document.exists():
         raise ValueError("目标源文件已存在但没有对应成功记录，不能覆盖：" + str(document))
 
@@ -156,7 +156,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
     run_id = uuid4().hex
     run_dir = root / ".smartui" / "temp" / run_id
     run_dir.mkdir(parents=True)
-    snapshot, operations_path = run_dir / "style-snapshot.json", run_dir / "operations.json"
+    snapshot, operations_path = run_dir / "style-snapshot.json", run_dir / "operations.jsonl"
     program_path, plan_path = run_dir / "program.py", run_dir / "plan.json"
     output, reopened_path = run_dir / "output" / document.name, run_dir / "reopened" / document.name
     output.parent.mkdir()
@@ -165,8 +165,6 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
     program_path.write_bytes(program["source"].encode("utf-8"))
     _write(plan_path, plan)
     _write(snapshot, {"style": style, "component_id": component_id, "spec": component["spec"]})
-    calls = []
-    _write(operations_path, calls)
     record = {"run_id": run_id, "started_at": datetime.now(timezone.utc).isoformat(),
               "style_sha256": style_sha256(style), "spec_sha256": spec_sha256(component["spec"]),
               "document": str(document), "operations_path": str(operations_path),
@@ -176,8 +174,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
               "plan_path": str(plan_path)}
 
     def trace(entry):
-        calls.append(entry)
-        _write(operations_path, calls)
+        operations.write(json.dumps(entry, ensure_ascii=False, allow_nan=False) + "\n")
 
     def relative(path):
         return path.relative_to(run_dir).as_posix()
@@ -185,7 +182,8 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
     started = perf_counter()
     try:
         client = client or PhotoCraftClient()
-        with client.session(run_dir, trace=trace) as session:
+        with (operations_path.open("x", encoding="utf-8", newline="\n", buffering=1) as operations,
+              client.session(run_dir, trace=trace) as session):
             record["backend"] = {"name": "photocraft", **session.backend}
             ids = None
             if latest:
@@ -198,12 +196,11 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
             session.call("doc.render", {"path": relative(before_preview), "maxSide": 0})
             session.call("doc.save", {"path": relative(output)})
             saved = read_document(output)
-            nodes = _check_identity(saved, plan, layer_ids)
-            _check_editable_parts(nodes, plan, layer_ids)
+            saved_nodes = _check_identity(saved, plan, layer_ids)
+            _check_editable_parts(saved_nodes, plan, layer_ids)
             if layers is not None:
                 selected_ids = {layer_ids[key] for key in layers}
-                old_nodes, new_nodes = _node_map(before), _node_map(saved)
-                if any(old_nodes[key]["sha256"] != new_nodes[key]["sha256"]
+                if any(old_nodes[key]["sha256"] != saved_nodes[key]["sha256"]
                        for key in old_nodes if key not in selected_ids):
                     raise RuntimeError("局部修改影响了非目标节点；候选文件已保留，原源文件未覆盖")
                 if before["document_state"] != saved["document_state"]:
@@ -216,7 +213,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
         design = component["spec"]["design"]
         for inspection in (saved, reopened):
             check_artwork_size(design, (inspection["width"], inspection["height"]), component_id)
-        saved_nodes, reopened_nodes = _node_map(saved), _node_map(reopened)
+        reopened_nodes = _node_map(reopened)
         verification = {"reopened": True,
                         "stable_node_ids": list(saved_nodes) == list(reopened_nodes),
                         "stable_pixels": _pixels(before_preview) == _pixels(preview),
@@ -226,26 +223,23 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
         if layers is not None:
             verification["unchanged_other_nodes"] = True
             verification["target_content_changed"] = any(
-                _node_map(before)[layer_ids[key]]["sha256"] != saved_nodes[layer_ids[key]]["sha256"] for key in layers)
+                old_nodes[layer_ids[key]]["sha256"] != saved_nodes[layer_ids[key]]["sha256"] for key in layers)
         if not all(verification[key] for key in ("reopened", "stable_node_ids", "stable_pixels", "stable_properties")):
             raise RuntimeError("源文件保存重开检查失败；候选产物已保留，原源文件未覆盖")
         record.update(status="verified", preview=str(preview), source_snapshot_path=str(output),
                       verification=verification, inspection={"before": _summary(saved), "reopened": _summary(reopened)},
                       drawing_elapsed_ms=(perf_counter() - started) * 1000, user_confirmation=None)
-        _write(run_dir / "result.json", record)
     except Exception as error:
         if isinstance(error, PhotoCraftCapabilityError):
             record["backend"] = {"name": "photocraft", **error.backend}
         record.update(status="failed", error=str(error))
-        _write(run_dir / "result.json", record)
-        run_dir = _keep_diagnostic(root, component_id, run_dir)
+        run_dir = _keep_diagnostic(root, component_id, run_dir, record)
         raise RuntimeError(f"制作失败，已保留本机诊断：{error}；现场记录：{run_dir}") from error
     try:
         updated = store.publish_run(project_root, expected_revision, component_id, record)
     except Exception as error:
         record.update(status="failed", error=str(error))
-        _write(run_dir / "result.json", record)
-        run_dir = _keep_diagnostic(root, component_id, run_dir)
+        run_dir = _keep_diagnostic(root, component_id, run_dir, record)
         raise RuntimeError(f"候选产物已生成，但发布或项目登记失败：{error}；结果文件：{run_dir / 'result.json'}") from error
     current = updated["data"]["components"][component_id]["latest_run"]
     shutil.rmtree(run_dir)
@@ -256,7 +250,7 @@ def draw_component(project_root, expected_revision, component_id, layers=None, *
             "drawing_elapsed_ms": record["drawing_elapsed_ms"]}
 
 
-def _keep_diagnostic(root, component_id, temporary):
+def _keep_diagnostic(root, component_id, temporary, record):
     """每个组件只保留最近失败现场，成功产物不依赖此目录。"""
     destination = root / ".smartui/diagnostics" / component_id
     runtime = (root / ".smartui").resolve()
@@ -264,6 +258,11 @@ def _keep_diagnostic(root, component_id, temporary):
         ProjectLayout(root)._check_managed_path(path)
         if not path.resolve().is_relative_to(runtime) or path.resolve() == runtime:
             raise ValueError(f"诊断路径越界：{path}")
+    for field in ("operations_path", "program_snapshot_path", "plan_path", "style_snapshot_path",
+                  "source_snapshot_path", "preview"):
+        if field in record:
+            record[field] = str(destination / Path(record[field]).relative_to(temporary))
+    _write(temporary / "result.json", record)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         shutil.rmtree(destination)

@@ -3,7 +3,7 @@
 from copy import deepcopy
 from graphlib import CycleError, TopologicalSorter
 
-from .page_layouts import iter_layout_nodes, validate_definition
+from .page_layouts import expand_preview_controls, iter_layout_nodes, validate_definition
 from .projects import ProjectError, _identifier, spec_sha256
 from .unity_contract import validate_catalog
 
@@ -180,7 +180,11 @@ def resolve_recipes(definitions, recipes, state):
         base_id = definition["base_control_id"]
         source = resolved[base_id] if base_id is not None else recipe
         item = {field: deepcopy(source[field]) for field in ("width", "height", "nodes", "slots", "button")}
-        item["parameters"] = deepcopy(definition["parameters"])
+        # 参数说明保留在公开目录，预览、构建和依赖摘要共用实际绑定字段。
+        item["parameters"] = {
+            key: {field: value for field, value in parameter.items() if field != "description"}
+            for key, parameter in definition["parameters"].items()
+        }
         nodes = _node_index(item["nodes"])
         if base_id is not None:
             if definition["parameters"].keys() != source["parameters"].keys():
@@ -209,16 +213,30 @@ def resolve_recipes(definitions, recipes, state):
             _check_sources(iter_layout_nodes(preview["nodes"]), images, styles, f"控件 {control_id} 的嵌套节点 {node['id']}")
             dependencies.update(preview["dependencies"])
         semantic = {**item, "layout": definition["layout"], "kind": recipe["kind"], "base_control_id": base_id}
-        semantic["parameters"] = {
-            key: {field: value for field, value in parameter.items() if field != "description"}
-            for key, parameter in item["parameters"].items()
-        }
         if base_id is not None:
             semantic["overrides"] = sorted(recipe["overrides"], key=lambda change: (change["node_id"], change["property"]))
         dependencies[control_id] = spec_sha256(semantic)
         item["dependencies"] = dependencies
         resolved[control_id] = item
     return resolved
+
+
+def validate_control_update(state, registry, recipes, control_id):
+    """保证引用仍可展开。已有实例的尺寸和文件在页面保存、构建时核对。"""
+    definitions = {key: item["definition"] for key, item in registry["controls"].items()}
+    controls = resolve_recipes(definitions, recipes, state)
+    state["unity_controls"] = controls
+    affected = {key for key, item in controls.items() if control_id in item["dependencies"]}
+    if not affected:
+        return
+    for key, page in state["layouts"].items():
+        nodes = page["definition"]["nodes"]
+        if not any(node["kind"] == "control" and node["control_id"] in affected for node in iter_layout_nodes(nodes)):
+            continue
+        try:
+            expand_preview_controls(state, nodes)
+        except ValueError as error:
+            raise ProjectError(f"控件修改使页面 {key} 无效：{error}") from error
 
 
 def control_preview(controls, control_id, parameters):

@@ -16,7 +16,7 @@ from smartui_mcp.unity_cli import UnityCliError
 from test_compositions import text_node
 from test_control_pages import control
 from test_page_layouts import image_node, label, project_font, save, typography_project, typography_spec
-from test_review_workflow import project as drawing_project
+from test_review_workflow import project as drawing_project, record_sample_run
 from test_export_workflow import export_item
 from test_unity import BUTTON_GUID, write_prefab
 from test_unity_recipes import definition, slot
@@ -315,7 +315,7 @@ def test_timeout_blocks_new_request_and_reconciles_original_result(builder_proje
     assert len(cli.calls) == 1
 
 
-@pytest.mark.parametrize("change", ["result", "related_source", "unrelated_source"])
+@pytest.mark.parametrize("change", ["result", "related_source", "related_recipe", "unrelated_source"])
 def test_reconcile_checks_receipt_and_related_inputs_when_project_changes(builder_project, tmp_path, change):
     root, store, builder, cli = builder_project
     define_image(builder, root, "button")
@@ -340,6 +340,11 @@ def test_reconcile_checks_receipt_and_related_inputs_when_project_changes(builde
             result["request_sha256"] = "0" * 64
         elif change == "related_source":
             replace_image("blue")
+        elif change == "related_recipe":
+            context = builder.context(root)
+            recipe = context["construction"]["recipes"]["button"]
+            recipe["nodes"][0].update(x=1, width=17)
+            builder.define_recipe(root, context["revision"], "button", recipe)
         else:
             save(store, store.context(root), [image_node()])
         write_result(path, result)
@@ -362,18 +367,227 @@ def test_reconcile_checks_receipt_and_related_inputs_when_project_changes(builde
         prepare(builder, root, ["button"])
 
 
-def test_stale_preparation_is_rejected_before_dispatch(builder_project):
+@pytest.mark.parametrize("stage", ["before", "during"])
+def test_unrelated_edits_do_not_block_dispatch_or_registration(builder_project, stage):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button", parameter=True)
+    define_image(builder, root, "other")
+    prepared = prepare(builder, root, ["button"])
+
+    def edit_unrelated_inputs():
+        save(store, store.context(root), [image_node()])
+        state = builder.context(root)
+        recipe = state["construction"]["recipes"]["other"]
+        recipe["nodes"][0].update(x=1, width=17)
+        public = builder.unity.context(root)["controls"]["other"]["definition"]
+        public["description"] = "独立的另一个控件"
+        builder.define_recipe(root, state["revision"], "other", recipe, public, state["registry_revision"])
+        catalog = builder.unity.context(root)
+        button = catalog["controls"]["button"]["definition"]
+        button["parameters"]["art"]["description"] = "按钮底图"
+        builder.unity.define_control(root, catalog["revision"], "button", button)
+
+    def apply(_, path):
+        write_result(path, prepared_result(path, ["created"]))
+        if stage == "during":
+            edit_unrelated_inputs()
+
+    if stage == "before":
+        edit_unrelated_inputs()
+    cli.callback = apply
+    result = builder.execute(root, prepared["request_id"])
+    assert result["status"] == "completed"
+    assert builder.reconcile(root, prepared["request_id"]) == result
+    catalog = builder.unity.context(root)["controls"]
+    assert catalog["button"]["file_status"] == "file_checked"
+    assert catalog["other"]["definition"]["description"] == "独立的另一个控件"
+    assert catalog["button"]["definition"]["parameters"]["art"]["description"] == "按钮底图"
+    assert builder.context(root)["controls"]["other"]["nodes"][0]["width"] == 17
+    assert prepare(builder, root, ["other"], operation="plan")["status"] == "prepared"
+    assert len(cli.calls) == 1
+
+
+def test_stale_target_is_rejected_before_dispatch(builder_project):
     root, store, builder, cli = builder_project
     define_image(builder, root, "button")
     prepared = prepare(builder, root, ["button"], operation="plan")
-    save(store, store.context(root), [image_node()])
+    state = builder.context(root)
+    recipe = state["construction"]["recipes"]["button"]
+    recipe["nodes"][0].update(x=1, width=17)
+    builder.define_recipe(root, state["revision"], "button", recipe)
     with pytest.raises(ProjectError, match="过期请求"):
         builder.execute(root, prepared["request_id"])
     assert cli.calls == []
 
 
-@pytest.mark.parametrize("tamper_middle", [False, True])
-def test_reconcile_checks_unselected_dependency_after_selected_ancestor_is_written(builder_project, tamper_middle):
+def test_reconcile_checks_the_selected_page_bindings_and_can_resume(builder_project):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button", event=True)
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    builder.execute(root, prepare(builder, root, ["button"])["request_id"])
+    save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)])
+
+    def bind(key):
+        builder.set_bindings(root, builder.context(root)["revision"], "screen", {"start": {"click": key}})
+
+    bind("menu.start")
+    prepared = prepare(builder, root, [], ["screen"], "plan")
+
+    def plan(_, path):
+        write_result(path, prepared_result(path, ["create"]))
+        bind("menu.back")
+
+    cli.callback = plan
+    with pytest.raises(ProjectError, match="绑定"):
+        builder.execute(root, prepared["request_id"])
+    with pytest.raises(ProjectError, match="尚未核对"):
+        prepare(builder, root, ["button"])
+    bind("menu.start")
+    assert builder.reconcile(root, prepared["request_id"])["status"] == "completed"
+    assert len(cli.calls) == 2
+
+
+def test_completed_request_details_are_only_read_for_that_request(builder_project):
+    root, _, builder, cli = builder_project
+    define_image(builder, root, "button")
+    completed = prepare(builder, root, ["button"], operation="plan")
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["create"]))
+    assert builder.execute(root, completed["request_id"])["status"] == "completed"
+    Path(completed["request_path"]).unlink()
+    assert builder.context(root)["operations"][0]["status"] == "completed"
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
+    with pytest.raises(ProjectError, match=completed["request_id"]):
+        builder.reconcile(root, completed["request_id"])
+
+
+@pytest.mark.parametrize("missing_details", [False, True])
+def test_pending_request_blocks_build_and_reexport_of_its_sprite(project, missing_details):
+    store, context = project
+    root = context["project_root"]
+    item = export_item() | {"output_path": "Assets/SmartUI/Sprites/button.png"}
+    store.export_assets(root, context["revision"], "sample", [item])
+    cli = FakeCli()
+    builder = UnityBuildStore(UnityStore(store), cli)
+    builder.configure(root, None, {"fonts": {}})
+    define_image(builder, root, "button")
+    request = prepare(builder, root, ["button"])
+    assert builder.execute(root, request["request_id"])["status"] == "indeterminate"
+    if missing_details:
+        Path(request["request_path"]).unlink()
+    with pytest.raises(ProjectError, match="尚未核对"):
+        prepare(builder, root, ["button"])
+    store.export_assets(root, store.context(root)["revision"], "sample", [item])
+    updated = record_sample_run(store, store.context(root), "redrawn", "blue")
+    with pytest.raises(ProjectError, match=request["request_id"]):
+        store.export_assets(root, updated["revision"], "sample", [item])
+    assert len(cli.calls) == 1
+
+
+def test_invalid_operation_status_cannot_be_treated_as_completed(builder_project):
+    root, _, builder, _ = builder_project
+    define_image(builder, root, "button")
+    request = prepare(builder, root, ["button"])
+    path = Path(request["request_path"]).with_name("operation.json")
+    record = json.loads(path.read_bytes())
+    path.write_text(json.dumps(record | {"status": "unknown"}), encoding="utf-8")
+    with pytest.raises(ProjectError, match=request["request_id"]):
+        builder.prepare(root, record["construction_revision"], ["button"], [])
+
+
+def test_catalog_preview_is_not_a_build_input_unless_used_by_a_node(builder_project, tmp_path):
+    root, store, builder, _ = builder_project
+    define_image(builder, root, "button")
+    source = tmp_path / "preview.png"
+    Image.new("RGB", (18, 12), "red").save(source)
+    store.register_image(root, store.context(root)["revision"], "catalog-preview", "展示图", str(source),
+                         {"kind": "imported", "description": "独立目录预览"})
+    before = prepare(builder, root, ["button"], operation="plan")["request"]
+    catalog = builder.unity.context(root)
+    public = catalog["controls"]["button"]["definition"] | {"preview_asset_id": "catalog-preview"}
+    builder.unity.define_control(root, catalog["revision"], "button", public)
+    after = prepare(builder, root, ["button"], operation="plan")["request"]
+    assert before["targets"] == after["targets"]
+    assert set(after["assets"]) == {"button"}
+    image = Path(store.context(root)["data"]["images"]["catalog-preview"]["path"])
+    image.unlink()
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
+    state = builder.context(root)
+    recipe = state["construction"]["recipes"]["button"]
+    recipe["nodes"][0]["asset_id"] = "catalog-preview"
+    builder.define_recipe(root, state["revision"], "button", recipe)
+    with pytest.raises(ValueError, match="catalog-preview"):
+        prepare(builder, root, ["button"])
+
+
+def test_prepare_checks_only_used_exports_and_reads_component_snapshots_once(builder_project, monkeypatch):
+    from smartui_mcp import page_dependencies
+
+    root, store, builder, _ = builder_project
+    context = store.context(root)
+    item = export_item() | {"asset_id": "poster", "state": "preview", "output_path": "Assets/UI/Art/poster.png"}
+    store.export_assets(root, context["revision"], "sample", [item])
+    define_image(builder, root, "button")
+    catalog = builder.unity.context(root)
+    definition = catalog["controls"]["button"]["definition"] | {
+        "source_component_ids": ["sample"], "preview_asset_id": "poster",
+    }
+    builder.unity.define_control(root, catalog["revision"], "button", definition)
+    run = context["data"]["components"]["sample"]["latest_run"]
+    reads = {Path(run[field]): 0 for field in ("plan_path", "style_snapshot_path")}
+    checked = []
+    read_bytes, design_issue = Path.read_bytes, page_dependencies.asset_design_issue
+
+    def read(path):
+        if path in reads:
+            reads[path] += 1
+        return read_bytes(path)
+
+    def check(state, asset):
+        checked.append(asset["output_path"])
+        return design_issue(state, asset)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(page_dependencies, "asset_design_issue", check)
+    request = prepare(builder, root, ["button"], operation="plan")["request"]
+    assert set(request["assets"]) == {"button"}
+    assert checked == ["Assets/UI/Art/button.png"]
+    assert all(count == 1 for count in reads.values())
+
+
+def test_only_target_dependencies_are_checked_when_planning_and_registering(builder_project, monkeypatch):
+    from smartui_mcp import unity
+
+    root, store, builder, cli = builder_project
+    for key, guid in (("button", BUTTON_GUID), ("other", "b" * 32)):
+        define_image(builder, root, key)
+        path = f"Assets/SmartUI/Controls/{key}.prefab"
+        (Path(root) / path).parent.mkdir(parents=True, exist_ok=True)
+        write_prefab(Path(root), path, guid)
+        builder.unity.register_prefab(root, builder.unity.context(root)["revision"], key, path, guid,
+                                      {"background": 700})
+    checked = []
+    verify = unity.verify_prefab
+
+    def track(directory, record):
+        checked.append(record["path"])
+        return verify(directory, record)
+
+    monkeypatch.setattr(unity, "verify_prefab", track)
+    request = prepare(builder, root, ["button"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["updated"]))
+    assert builder.execute(root, request["request_id"])["status"] == "completed"
+    assert not any(name.endswith("/other.prefab") for name in checked)
+    save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)])
+    checked.clear()
+    prepare(builder, root, [], ["screen"], "plan")
+    assert checked == ["Assets/SmartUI/Controls/button.prefab"]
+    builder.unity.context(root)
+    assert any(name.endswith("/other.prefab") for name in checked)
+
+
+@pytest.mark.parametrize(("tamper_middle", "edit_project"), [(False, True), (True, True), (True, False)])
+def test_reconcile_checks_unselected_dependency_after_selected_ancestor_is_written(
+        builder_project, tamper_middle, edit_project):
     root, store, builder, cli = builder_project
     define_image(builder, root, "button")
     variants = {"middle": ("b" * 32, BUTTON_GUID), "outer": ("c" * 32, "b" * 32)}
@@ -415,12 +629,13 @@ def test_reconcile_checks_unselected_dependency_after_selected_ancestor_is_writt
         if tamper_middle:
             middle_path = middle["request"]["targets"][1]["path"]
             write_prefab(Path(root), middle_path, variants["middle"][0], name="Unrelated edit", nested_guid=BUTTON_GUID)
-        save(store, store.context(root), [image_node()])
+        if edit_project:
+            save(store, store.context(root), [image_node()])
 
     cli.callback = apply
     batch = prepare(builder, root, ["button", "outer"])
     if tamper_middle:
-        with pytest.raises(ProjectError, match="依赖控件 middle.*sha256"):
+        with pytest.raises(ProjectError, match="middle.*sha256"):
             builder.execute(root, batch["request_id"])
         return
 

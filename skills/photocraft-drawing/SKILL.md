@@ -16,7 +16,7 @@ description: 使用 PhotoCraft 为新设计或定稿图素制作可编辑的基�
 1. 用 `photocraft_status` 确认本机 CLI 可用，并查看是否缺少制作所需的接口或命令。依赖缺失时报告具体缺项，不自动下载或替换后端。 [PhotoCraft 制作接口](../../docs/photocraft-contract.md#mcp-工具)
 2. 保存实现 `build(parameters, spec, component_id)` 的程序，定义引用 `program_id` 的组件。缺少必需参数明确报错，不能添加制作兜底。
 3. 首次编写或需要诊断计划时，用 `project_plan_component` 检查原生形状、分组、像素节点、效果及蒙版。`project_draw_component` 本身会执行程序并严格预检；已明确的参数调整无需为了固定顺序重复单独预检。预检不代表文件已经生成。
-4. 用 `project_draw_component` 核对当前计划。局部修改用 `layers` 指定所有受影响的 key，包含只改图层名称的节点。省略时更新全部。改名保留原 ID，画布尺寸、key、类型、父级或顺序变化时使用新组件 ID。返回 `reused=true` 表示复用已验证的原运行，本次没有执行 PhotoCraft。
+4. 用 `project_draw_component` 核对当前计划。局部修改用 `layers` 指定所有受影响的 key，包含只改图层名称的节点。省略时更新全部。允许同名图层，按 key 定位，改名保留原 ID，画布尺寸、key、类型、父级或顺序变化时使用新组件 ID。返回 `reused=true` 表示复用已验证的原运行，本次没有执行 PhotoCraft。
 5. 查看[发布检查](../../docs/photocraft-contract.md#执行与失败)结果，用实际 PNG 核对目标尺寸和背景下的轮廓、留白、状态及外扩效果边界。需要诊断源文件或定位编辑属性时，可按需查看 `editable` 视图。首次采用一种画法或编辑入口存疑时，用代表样片的副本[试改约定的属性](../../docs/editable-component-artwork.md#保存源文件并验证交接)。
 
 按定稿制作时，交付前以目标显示尺寸为基准，将当前成品与原图的对应区域缩放到可比尺度，逐处核对各图素的关键部位，必要时等比放大查看。拆成多层的效果还要按实际层序组合后检查。代表样片用于校准共用画法。记录当前成品的剩余差异，尚未解决的反馈保持开放。

@@ -21,9 +21,9 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_execute_unity_build` | 传入 `request_id`，通过目标 Editor 执行该请求并核对结果 |
 | `project_reconcile_unity_build` | 传入同一个 `request_id`，只核对已有执行结果和资源 |
 
-公开目录的版本来自 `project_unity_context`，对应 `smart-ui/unity/registry.json`。构建配置、制作定义与业务绑定共用 `project_unity_build_context` 的 `revision`，对应 `smart-ui/unity/construction.json`。两种记录首次写入时分别使用 `expected_revision: null`，之后使用各自的最新版本。构建请求同时固定制作资料的 `source_revision`、目录版本和构建资料版本。发生冲突时重新读取对应资料，核对差异后准备新请求。
+公开目录的版本来自 `project_unity_context`，对应 `smart-ui/unity/registry.json`。构建配置、制作定义与业务绑定共用 `project_unity_build_context` 的 `revision`，对应 `smart-ui/unity/construction.json`。两种记录首次写入时分别使用 `expected_revision: null`，之后使用各自的最新版本。请求记录制作资料、控件目录和构建资料的版本，用于判断执行和登记前是否需要复核所选内容。
 
-已存在制作定义时，如果修改状态图或公开槽位会同时影响目录和制作输入，通过 `project_define_unity_recipe` 一次提交 `recipe` 与完整 `definition`，并分别提供构建资料和公开目录的 revision。工具验证最终组合及已有页面后，一起保存目录、使用文档和制作定义；不能先把其中一份保存成不一致状态。单独修改文案或节点属性时只传 `recipe`。
+已存在制作定义时，如果修改状态图或公开槽位会同时影响目录和制作输入，通过 `project_define_unity_recipe` 一次提交 `recipe` 与完整 `definition`，并分别提供构建资料和公开目录的 revision。工具核对最终组合及受影响页面的实例引用和参数后，一起保存目录、使用文档和制作定义。修改控件尺寸后，通过 `project_page_dependencies` 定位页面，再更新实例尺寸。保存和构建页面时仍会核对尺寸和所用文件。单独修改文案或节点属性时只传 `recipe`。
 
 目录登记和静态交付清单使用 schema 1。当前清单位于 `smart-ui/unity/handoffs/<handoff_id>.json`，同 ID 重新准备时保存当前结果。工具维护 `smart-ui/docs/unity-controls.md`，其中展示使用约定、预制体及使用位置。修改说明、接口或登记须通过工具。目录文档缺失或有手工修改时，仍可读取目录，后续目录写入会重新生成文档。重新准备同一 ID 的静态交付前，工具会检查该清单的文件、摘要和请求，拒绝覆盖异常清单。其他清单文件的缺失或改动不阻止当前操作。工程持久化资料随 Git 保存。
 
@@ -32,10 +32,10 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 在目标 Unity 6 工程的当前目录和分支操作。工程须启用 Force Text 资源序列化，已具备 Unity Pipeline 的 `script run` 能力及 uGUI、TextMeshPro 和 Newtonsoft JSON。运行构建时 Editor 须处于空闲的编辑模式。用以下命令核对所选工程的命令目录。
 
 ```powershell
-unity --format json --no-banner --non-interactive command --project-path "<Unity 工程绝对路径>" --detail full
+unity --format json --no-banner --non-interactive command --project-path "<Unity 工程绝对路径>" --result-only --query "script run" --detail full
 ```
 
-SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册的 `script run`。直接使用 CLI 时，将带空格的命令名作为一个参数传给 `unity command`。Unity Pipeline 接收插件随附的固定 C# 脚本，在内存中编译，并把请求路径作为 JSON 参数交给固定静态入口。构建使用 Unity 原生 API 导入资源、保存预制体及核对受管属性。构建脚本位于工程 `Assets` 之外，工程依赖由项目维护。必需的命令、程序集或字体材质缺失时，工具明确报错。
+SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册的 `script run`。使用支持 `--query` 和 `--result-only` 的 CLI。查询只取匹配的命令，核对工程路径、命令来源及参数。执行时从 `result` 读取请求 ID、结果路径和状态。直接调用时，将带空格的命令名作为一个参数传给 `unity command`。Unity Pipeline 接收插件随附的固定 C# 脚本，在内存中编译，并把请求路径作为 JSON 参数交给固定静态入口。构建使用 Unity 原生 API 导入资源、保存预制体及核对受管属性。构建脚本位于工程 `Assets` 之外，工程依赖由项目维护。必需的命令、程序集或字体材质缺失时，工具明确报错。
 
 ## 定义控件
 
@@ -90,7 +90,7 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 ```
 
 - ID 以字母或数字开头，可包含字母、数字、点、下划线和连字符。同一范围内的 ID 不得重复或仅大小写不同。矩形尺寸使用有限数值，最小值可为零，最大值为正数或 `null`，且有最大值时不得小于最小值。
-- `source_component_ids` 引用制作组件，`asset_ids`、`preview_asset_id` 和状态图引用已登记图像，`text_style_ids` 引用项目文字角色。控件 ID 和制作组件 ID 各自标识对应资料。
+- `source_component_ids` 引用制作组件，`asset_ids`、`preview_asset_id` 和状态图引用已登记图像，`text_style_ids` 引用项目文字角色。控件和制作组件各自使用独立的 ID。Editor 构建按节点、按钮状态、变体覆盖和实例参数收集实际使用的图像与文字角色。只作目录展示的图像不会单独触发导入。参数说明由公开目录维护，修改说明不影响构建。
 - 删除被 Unity 控件引用的文字角色前，先通过控件工具调整 `text_style_ids`。文字规范工具会拒绝删除仍被引用的角色，并指出对应控件。
 - `text` 和 `image` 槽位可声明实例参数；一个槽位的同一属性只能由一个参数控制。参数类型为 `string`、`number`、`boolean` 或 `asset_id`。实例须提供所有必需参数，其余按需传入。状态映射只接受公开图像槽位和已登记的资产。
 - `content`、`event` 和 `data` 槽位接收业务绑定键。实例须提供必需业务槽位的绑定。`control_type`、`component_type`、参数属性名和绑定键由项目约定，实际 Unity 组件及业务行为仍须工程验证。
@@ -162,7 +162,9 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 结果按实例 ID 和槽位 ID 记录嵌套槽位。每条记录包含当前预制体中实例排列容器的 `scope_file_id`，以及槽位来源预制体的 `control_id`、`guid` 和 `file_id`。两个同源实例可共享来源身份，各自在当前预制体中使用不同的实例容器。Editor 保存重开后核对各实例范围内的目标对象，SmartUI 再核对本地容器和已登记的来源。
 
-构建请求只能执行一次。执行前，项目资料、控件目录或构建资料的 revision 变化都需要重新准备。执行后核对结果时，普通项目资料变化会触发目标路径及直接、依赖摘要的复查，相关输入一致才可继续登记。控件目录和构建资料仍须与请求的 revision 一致。部分执行结果会区分成功与失败目标，工具只登记已经核对的控件产物。
+构建请求只能执行一次。准备后若制作资料、控件目录或构建资料的版本变化，工具复核所选目标、依赖及页面业务绑定。执行前还核对请求中的预期文件状态。执行后按目标路径、直接和依赖摘要、控件登记与实际回执核对，允许本次构建写入目标文件。即使资料版本未变，登记前仍会核对本次引用但未参与写入的预制体文件。无关页面或控件的修改不会阻断执行或登记。执行前发现相关输入已改变时，核对差异并重新准备。执行后发现冲突时，先处理冲突，再核对原请求。部分成功时只登记已核对的产物。
+
+查询操作列表和检查能否开始构建时读取 `operation.json`。已结束请求的明细缺失不阻断新构建。执行或核对指定请求时必须验证对应的 `request.json`，重新导出构建目录中的 Sprite 时也须检查未完成请求是否使用该图像。
 
 遇到超时、结果缺失或结果核对失败时，保留当前请求 ID，使用 `project_reconcile_unity_build` 检查同一次执行留下的文件。未完成核对的请求会阻止新构建。若 Editor 中断后始终没有完整结果，或资源留有 `.pending`，需要人工核对请求、目标文件及其 `.meta`、成功基线和中断记录。当前工具只报告状态和冲突，尚无自动补回执、回滚或解锁操作。
 
@@ -252,6 +254,6 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 矩形在页面左上坐标系内，位置非负，宽高为正，边缘不得超出页面，实例尺寸须满足控件约定。页面 ID 在请求内唯一，实例 ID 在本页内唯一。请求中的适配器标识和版本用于标注接入目标及计算签名，工具此时不执行适配器。清单保留参数和绑定的显式值，省略可选参数表示按控件继承约定处理。
 
-准备时检查实例引用的控件、基础和嵌套依赖均已通过当前文件核对。工具检查相关图像的真实文件及来源是否过期、文字角色对应的字体文件与摘要、来源组件是否按当前输入制作。来源组件必须有成功产物，其计划和风格快照还须与登记的组件、规格及风格摘要一致。风格规则或参考变化可以单独复查外观。绘制输入变化时先调用 `project_draw_component` 核对计划，再根据依赖查询重导受影响的资产。图像、字体、预制体或本次要更新的清单与登记不符时，先核对差异，再恢复文件或通过相应工具更新登记。
+准备时检查实例引用的控件、基础和嵌套依赖均已通过当前文件核对。静态清单包含目录声明的资产和展示图。工具检查这些图像的真实文件及来源是否过期、文字角色对应的字体文件与摘要、来源组件是否按当前输入制作。来源组件必须有成功产物，其计划和风格快照还须与登记的组件、规格及风格摘要一致。风格规则或参考变化可以单独复查外观。绘制输入变化时先调用 `project_draw_component` 核对计划，再根据依赖查询重导受影响的资产。图像、字体、预制体或本次要更新的清单与登记不符时，先核对差异，再恢复文件或通过相应工具更新登记。
 
 清单记录控件和预制体身份、工程相对资源路径、来源摘要、实例和每页签名。`direct_sha256` 对应页面输入、适配器标识与版本、实例直接选择的预制体 GUID。`dependency_sha256` 覆盖当前页引用的控件契约、预制体记录和槽位来源，包含继承和嵌套依赖，以及相关制作资源。用同一 ID 重做清单时，返回的 `page_changes` 标记新增（`new`）、直接输入变化（`inputs_changed`）、仅依赖签名变化（`dependencies_changed`）或无变化（`unchanged`）。清单的 `unity_validation` 为 `not_performed`。

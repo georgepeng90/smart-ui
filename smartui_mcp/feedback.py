@@ -47,6 +47,7 @@ def add_feedback(state: dict, feedback_id: str, comparison_id: str, observation:
         "id": feedback_id, "comparison_id": comparison_id,
         "observation": observation, "suggested_change": suggested_change, "target_nodes": list(target_nodes),
         "rule_ids": list(rule_ids), "source": source, "status": "open",
+        "open_region_sha256": comparison["images"]["artifact"]["sha256"],
         "reviewed_artifact_sha256": comparison["artifact"]["sha256"],
         "reference_sha256": comparison["reference"]["sha256"],
         "reference_region_source_xywh": list(comparison["reference"]["region_source_xywh"]),
@@ -73,7 +74,14 @@ def update_feedback(state: dict, feedback_id: str, status: str, comment: str,
     if (reference["sha256"] != record["reference_sha256"]
             or reference["region_source_xywh"] != record["reference_region_source_xywh"]):
         raise ProjectError(f"复查反馈 {feedback_id} 必须使用相同的参考图和源图区域")
-    artifact_sha256 = comparison["artifact"]["sha256"]
-    if status == "resolved" and artifact_sha256 == record["reviewed_artifact_sha256"]:
-        raise ProjectError(f"解决反馈 {feedback_id} 需要复查预览图 SHA-256 已变化的当前产物")
-    record.update(status=status, source=source, comment=comment, reviewed_artifact_sha256=artifact_sha256)
+    region = comparison["images"]["artifact"]["sha256"]
+    baseline = record.get("open_region_sha256")
+    if status == "resolved":
+        if not baseline:
+            raise ProjectError(f"反馈 {feedback_id} 缺少原产物区域的摘要，请先用 open 记录仍有偏差的区域")
+        if region == baseline:
+            raise ProjectError(f"反馈 {feedback_id} 对应的产物区域没有变化，不能标记为已解决")
+    elif status == "open" and (record["status"] != "open" or not baseline):
+        record["open_region_sha256"] = region
+    record.update(status=status, source=source, comment=comment,
+                  reviewed_artifact_sha256=comparison["artifact"]["sha256"])

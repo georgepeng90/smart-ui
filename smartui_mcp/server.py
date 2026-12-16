@@ -437,7 +437,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     @server.tool()
     async def project_update_feedback(project_root: str, expected_revision: str, feedback_id: str, status: str,
                                       comment: str, comparison_id: str, source: str = "model") -> Any:
-        """更新当前反馈状态和复查说明，不保留历史流水；resolved 必须基于已变化的产物，技术检查不等于用户美术确认。"""
+        """更新反馈状态和复查说明。标为 resolved 前须复查发生变化的原产物区域。用户美术确认单独记录。"""
         return await asyncio.to_thread(projects.update_feedback, project_root, expected_revision, feedback_id,
                                         status, comment, comparison_id, source)
 

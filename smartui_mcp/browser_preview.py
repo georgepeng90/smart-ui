@@ -1,6 +1,8 @@
 """由独立本地 HTML 生成页面预览和同源 Chromium 截图。"""
 
 import base64
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from functools import cached_property
 import hashlib
 from io import BytesIO
 import json
@@ -545,9 +547,47 @@ def _font_subset(node, text):
     return _data_url(output.getvalue(), "font/otf")
 
 
-def measure_text_widths(nodes):
+class PreviewSession:
+    """一次预览请求共享字体映射和浏览器进程，测量与截图各用独立页面。"""
+
+    def __init__(self):
+        self.fonts = {}
+        self._resources = ExitStack()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._resources.close()
+
+    @cached_property
+    def browser(self):
+        try:
+            from playwright.sync_api import Error, sync_playwright
+        except ImportError as error:
+            raise RuntimeError("浏览器预览需要 Playwright；请运行 python -m pip install playwright，然后运行 python -m playwright install chromium") from error
+        playwright = self._resources.enter_context(sync_playwright())
+        try:
+            return self._resources.enter_context(closing(playwright.chromium.launch()))
+        except Error as error:
+            raise RuntimeError("Chromium 启动失败；请运行 python -m playwright install chromium，并检查浏览器运行依赖。原始错误：" + str(error)) from error
+
+
+@contextmanager
+def _tab(preview, action, **options):
+    with (PreviewSession() if preview is None else nullcontext(preview)) as session:
+        browser = session.browser
+        from playwright.sync_api import Error
+        try:
+            with closing(browser.new_context(**options)) as context:
+                context.set_offline(True)
+                yield context.new_page(), browser.version
+        except Error as error:
+            raise ValueError(f"{action}失败：{error}") from error
+
+
+def measure_text_widths(nodes, *, preview=None):
     """使用真实字体和 Chromium 单行排版批量测量内容宽度，包含效果预留。"""
-    from playwright.sync_api import Error, sync_playwright
 
     if not nodes:
         return {}
@@ -558,14 +598,8 @@ def measure_text_widths(nodes):
             fonts[path] = {"family": f"SmartUIMeasure_{len(fonts)}",
                            "url": _resource(path, node["font_sha256"], f"文字节点 {node['id']} 的字体", "font/otf")}
         items.append({**node, "font_family": fonts[path]["family"]})
-    with sync_playwright() as playwright:
-        browser = None
-        try:
-            browser = playwright.chromium.launch()
-            context = browser.new_context()
-            context.set_offline(True)
-            tab = context.new_page()
-            return tab.evaluate(r"""async ({fonts, nodes}) => {
+    with _tab(preview, "Chromium 测量文字内容宽度") as (tab, _):
+        return tab.evaluate(r"""async ({fonts, nodes}) => {
               for (const font of fonts) {
                 const face = new FontFace(font.family, `url(${font.url})`);
                 await face.load();
@@ -600,12 +634,7 @@ def measure_text_widths(nodes):
                 span.remove();
               }
               return result;
-            }""", {"fonts": list(fonts.values()), "nodes": items})
-        except Error as error:
-            raise ValueError(f"Chromium 测量文字内容宽度失败：{error}") from error
-        finally:
-            if browser is not None:
-                browser.close()
+        }""", {"fonts": list(fonts.values()), "nodes": items})
 
 
 def _html(page):
@@ -694,34 +723,18 @@ body.screenshot #overlay { display: none; }
 <script type="application/json" id="page-data">""" + payload + "</script>\n<script>" + _SCRIPT + "</script></body></html>\n"
 
 
-def _capture(html_path, png_path, width, height):
-    try:
-        from playwright.sync_api import Error, sync_playwright
-    except ImportError as error:
-        raise RuntimeError("浏览器预览需要 Playwright；请运行 python -m pip install playwright，然后运行 python -m playwright install chromium") from error
-    with sync_playwright() as playwright:
-        try:
-            browser = playwright.chromium.launch()
-        except Error as error:
-            raise RuntimeError("Chromium 启动失败；请运行 python -m playwright install chromium，并检查浏览器运行依赖。原始错误：" + str(error)) from error
-        try:
-            context = browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=1,
-                                          color_scheme="light", reduced_motion="reduce", locale="zh-CN")
-            context.set_offline(True)
-            tab = context.new_page()
-            tab.goto(html_path.as_uri(), wait_until="load")
-            evidence = tab.evaluate("() => window.smartuiForScreenshot()")
-            environment = tab.evaluate("() => ({device_scale_factor: devicePixelRatio, user_agent: navigator.userAgent})")
-            tab.screenshot(path=str(png_path), type="png", omit_background=True, animations="disabled")
-            return {"engine": "chromium", "version": browser.version, "viewport": {"width": width, "height": height},
-                    **environment, **evidence}
-        except Error as error:
-            raise ValueError(f"浏览器页面渲染失败：{error}") from error
-        finally:
-            browser.close()
+def _capture(html_path, png_path, width, height, preview):
+    viewport = {"width": width, "height": height}
+    with _tab(preview, "浏览器页面渲染", viewport=viewport, device_scale_factor=1,
+              color_scheme="light", reduced_motion="reduce", locale="zh-CN") as (tab, version):
+        tab.goto(html_path.as_uri(), wait_until="load")
+        evidence = tab.evaluate("() => window.smartuiForScreenshot()")
+        environment = tab.evaluate("() => ({device_scale_factor: devicePixelRatio, user_agent: navigator.userAgent})")
+        tab.screenshot(path=str(png_path), type="png", omit_background=True, animations="disabled")
+        return {"engine": "chromium", "version": version, "viewport": viewport, **environment, **evidence}
 
 
-def render_page(directory: Path, page: dict, *, annotate=False, annotation_device=None) -> dict:
+def render_page(directory: Path, page: dict, *, annotate=False, annotation_device=None, preview=None) -> dict:
     """保存可离线打开的 HTML，以同一页面输出参考尺寸的 PNG 和渲染证据。"""
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -729,7 +742,7 @@ def render_page(directory: Path, page: dict, *, annotate=False, annotation_devic
     png_path = directory / "overview.png"
     html_path.write_text(_html(page), encoding="utf-8", newline="\n")
     annotation_path = directory / "annotated.png" if annotate else None
-    renderer = _capture(html_path, png_path, page["width"], page["height"])
+    renderer = _capture(html_path, png_path, page["width"], page["height"], preview)
     result = {"html": {"path": str(html_path), "sha256": _sha(html_path.read_bytes())},
             "overview": {"path": str(png_path), "sha256": _sha(png_path.read_bytes()),
                          "size": [page["width"], page["height"]]}, "renderer": renderer}

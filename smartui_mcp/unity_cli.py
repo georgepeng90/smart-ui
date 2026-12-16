@@ -40,10 +40,17 @@ class UnityCliClient:
         project = Path(project_root).resolve()
         if not project.is_dir():
             raise UnityCliError(f"Unity 工程目录不存在：{project}")
-        data = self._run(project, "--detail", "full")
+        response = self._run(project, "--query", COMMAND_ID, "--detail", "full")
+        data = response.get("data")
         commands = data.get("commands") if isinstance(data, dict) else None
-        if not isinstance(commands, list) or any(not isinstance(row, dict) for row in commands):
+        if response.get("success") is not True or not isinstance(commands, list) or any(
+            not isinstance(row, dict) for row in commands
+        ):
             raise UnityCliError(f"Unity CLI 命令目录缺少有效的 data.commands：{project}")
+        target = data.get("target")
+        reported_path = target.get("projectPath") if isinstance(target, dict) else None
+        if not isinstance(reported_path, str) or not Path(reported_path).is_absolute() or Path(reported_path).resolve() != project:
+            raise UnityCliError(f"Unity CLI 命令发现（{project}）返回的工程路径不匹配：{reported_path!r}", response=response)
         matches = [
             row for row in commands
             if row.get("name") == "run" and row.get("group") == "script" and row.get("package") == COMMAND_PACKAGE
@@ -94,19 +101,13 @@ class UnityCliClient:
             "--args", json.dumps([str(request)]), "--mode", "ephemeral",
             "--timeout", str(self.timeout_seconds), executing=True,
         )
-        execution = data.get("result") if isinstance(data, dict) else None
-        command_success = data.get("success") if isinstance(data, dict) else None
-        if command_success is False or (isinstance(execution, dict) and execution.get("success") is False):
-            raise UnityCliError(
-                f"Unity CLI {COMMAND_ID} 执行失败（{project}）：{execution}",
-                indeterminate=True, response=data,
-            )
-        receipt = execution.get("result") if isinstance(execution, dict) else None
+        receipt = data.get("result")
         if (
             not isinstance(receipt, dict)
-            or execution.get("success", command_success) is not True
             or receipt.keys() != {"request_id", "result_path", "status"}
-            or any(not isinstance(value, str) or not value for value in receipt.values())
+            or receipt["request_id"] != request.parent.name
+            or receipt["result_path"] != request.with_name("result.json").relative_to(project).as_posix()
+            or receipt["status"] not in ("success", "failed")
         ):
             raise UnityCliError(
                 f"Unity CLI {COMMAND_ID} 缺少有效的 SmartUI 执行回执（{project}）",
@@ -117,7 +118,7 @@ class UnityCliClient:
     def _run(self, project, *arguments, executing=False):
         argv = [
             "unity", "--format", "json", "--no-banner", "--non-interactive",
-            "command", "--project-path", str(project), "--timeout", str(self.timeout_seconds),
+            "command", "--project-path", str(project), "--timeout", str(self.timeout_seconds), "--result-only",
             *arguments,
         ]
         operation = COMMAND_ID if executing else "命令发现"
@@ -148,14 +149,6 @@ class UnityCliClient:
                 indeterminate=executing,
                 response=response,
             )
-        if not isinstance(response, dict) or response.get("success") is not True or "data" not in response:
+        if not isinstance(response, dict):
             raise UnityCliError(f"{context}返回了无效的 Unity CLI JSON 响应", indeterminate=executing)
-        data = response["data"]
-        target = data.get("target") if isinstance(data, dict) else None
-        if isinstance(target, dict) and "projectPath" in target:
-            reported_path = target["projectPath"]
-            if not isinstance(reported_path, str) or not Path(reported_path).is_absolute() or Path(reported_path).resolve() != project:
-                raise UnityCliError(
-                    f"{context}返回的工程路径不匹配：{reported_path!r}", indeterminate=executing, response=response,
-                )
-        return data
+        return response

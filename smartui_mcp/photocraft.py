@@ -260,6 +260,8 @@ def apply_plan(session, plan, layer_ids=None, selected=None):
             if node["kind"] == "group":
                 _command(session, "layer.setExpanded", {"layer": native_id, "expanded": False})
         _command(session, "layer.delete", {"layer": anchor})
+        current = session.call("doc.inspect")
+        live = _live_nodes(current)
     else:
         if type(layer_ids) is not dict or set(layer_ids) != keys or any(type(v) is not int or v <= 0 for v in layer_ids.values()) or len(set(layer_ids.values())) != len(layer_ids):
             raise ProgramError("layer_ids 必须完整映射计划 key 到互不重复的原生整数 ID")
@@ -285,8 +287,6 @@ def apply_plan(session, plan, layer_ids=None, selected=None):
         if actual_order != expected_order:
             raise ProgramError("原位更新不能改变同一父节点内的图层顺序")
     chosen = keys if selected is None else set(selected)
-    current = session.call("doc.inspect")
-    live = _live_nodes(current)
     # 隐藏目标和祖先会阻止原生绘制；只暂时显示相关路径，结束时恢复未选祖先。
     temporary_visible = []
     for key in chosen:
@@ -311,7 +311,7 @@ def apply_plan(session, plan, layer_ids=None, selected=None):
             _command(session, "layer.vectorMask.delete", {"layer": native_id})
         if node["kind"] == "shape" and not creating:
             shape = dict(node["shape"])
-            # 0.20.1 的 shape.edit 用 path 字段替换轮廓；kind:path 只属于创建接口。
+            # shape.edit 用 path 字段替换轮廓，kind:path 只属于创建接口。
             if shape["kind"] == "path":
                 del shape["kind"]
             _command(session, "shape.edit", shape | {"layer": native_id, "name": node["name"]})

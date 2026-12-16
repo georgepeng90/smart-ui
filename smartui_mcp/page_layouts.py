@@ -265,7 +265,8 @@ def _resolve_component_usages(state, groups, usages):
     return result
 
 
-def _expand_preview_controls(state, nodes):
+def expand_preview_controls(state, nodes):
+    """展开嵌套控件并检查实例参数，保留后续排版所需的依赖与固定尺寸。"""
     dependencies, fixed_sizes = {}, {}
     count = 0
 
@@ -300,7 +301,7 @@ def _expand_preview_controls(state, nodes):
 
 def iter_page_preview_nodes(state, nodes):
     """按当前控件定义遍历浏览器使用的分组及图文，无需测量布局。"""
-    expanded, _, _ = _expand_preview_controls(state, nodes)
+    expanded, _, _ = expand_preview_controls(state, nodes)
     yield from iter_layout_nodes(expanded)
 
 
@@ -320,13 +321,14 @@ def _layout_tree(nodes, placed, groups):
     return [place(node) for node in nodes]
 
 
-def resolve_definition(state, definition, *, include_layout_tree=False):
+def resolve_definition(state, definition, *, include_layout_tree=False, preview=None):
     """解析当前资产和文字样式，校验构建输入使用的真实文件。"""
     result = deepcopy(definition)
-    result["nodes"], dependencies, fixed_sizes = _expand_preview_controls(state, result["nodes"])
+    result["nodes"], dependencies, fixed_sizes = expand_preview_controls(state, result["nodes"])
     if dependencies:
         result["control_dependencies"] = dependencies
     content_text, usages = [], {}
+    fonts = preview.fonts if preview is not None else {}
     for node in iter_layout_nodes(result["nodes"]):
         if node["kind"] == "group" and "component_id" in node:
             _apply_component_padding(state, node, usages)
@@ -343,14 +345,14 @@ def resolve_definition(state, definition, *, include_layout_tree=False):
         if node["overflow"] == "shrink" and node["min_font_size"] > style["font_size"]:
             raise ValueError(f"{label}.min_font_size 不得大于角色样式 {style_id} 的字号 {style['font_size']}")
         typography.validate_font(style["font_path"], style["font_sha256"], text=node["text"],
-                                 label=f"{label} 的样式 {style_id}")
+                                 label=f"{label} 的样式 {style_id}", cache=fonts)
         node.update(style, text_style_sha256=typography.style_digest(spec, style_id))
         if node["width"] == "content":
             content_text.append(node)
     if content_text:
         from .browser_preview import measure_text_widths
 
-        widths = measure_text_widths(content_text)
+        widths = measure_text_widths(content_text, preview=preview)
         for node in content_text:
             measured = widths[node["id"]]
             _integer(measured["width"], f"文字节点 {node['id']} 测得的内容宽度", 1)

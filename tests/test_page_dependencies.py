@@ -166,6 +166,20 @@ def test_dependencies_report_export_and_page_staleness_until_the_current_run_is_
     assert store.page_dependencies(root)["pages"]["screen"]["status"] == "current"
 
 
+def test_replaced_asset_is_only_a_source_of_the_saved_snapshot(typography_project, label):
+    store, context = typography_project
+    root = context["project_root"]
+    saved = save(store, context, [image_node()])
+    built = store.build_layout(root, saved["revision"], "screen")
+    updated = save(store, built, [label])
+    style = context["data"]["style"]
+    changed = store.update_style(root, updated["revision"], "", style["rules"], {"outline": 3}, style["reference_ids"])
+    assert not store.get_page_build(root, "screen")["matches_sources"]
+    page = store.page_dependencies(root)["pages"]["screen"]
+    assert page == {"status": "stale", "stale_reasons": ["layout_changed"], "source_issues": []}
+    assert store.rebuild_pages(root, changed["revision"], ["screen"])["completed_layout_ids"] == ["screen"]
+
+
 def test_rebuild_preflights_every_page_before_publishing_any(typography_project, label, project_font):
     store, context = typography_project
     root = context["project_root"]
@@ -182,6 +196,66 @@ def test_rebuild_preflights_every_page_before_publishing_any(typography_project,
     assert after["revision"] == current["revision"]
     assert after["data"].get("page_builds", {}) == {}
     assert not (Path(root) / "smart-ui/previews/pages").exists()
+
+
+def test_batch_measures_once_per_layout_and_shares_font_and_browser(typography_project, label, monkeypatch):
+    from playwright.sync_api import BrowserType
+    from smartui_mcp import browser_preview, typography
+
+    store, context = typography_project
+    root = context["project_root"]
+    spec = context["data"]["typography"]
+    spec["styles"]["second"] = dict(spec["styles"]["button-label"])
+    current = store.update_typography(root, context["revision"], spec)
+    caption = {k: v for k, v in label.items() if k not in ("x", "y")}
+    caption.update(width="content", wrap=False, text="A")
+    group = {"id": "row", "kind": "group", "x": 0, "y": 0, "width": 64, "height": 48,
+             "layout": {"direction": "row", "align": "center"},
+             "children": [caption, caption | {"id": "other", "text_style_id": "second"}]}
+    for key in ("first", "last"):
+        current = save(store, current, [group], layout_id=key)
+    calls = {}
+
+    def count(owner, name):
+        original = getattr(owner, name)
+        calls[name] = 0
+
+        def counted(*args, **options):
+            calls[name] += 1
+            return original(*args, **options)
+
+        monkeypatch.setattr(owner, name, counted)
+
+    count(browser_preview, "measure_text_widths")
+    count(BrowserType, "launch")
+    count(typography, "TTFont")
+    batch = store.rebuild_pages(root, current["revision"], ["first", "last"])
+    assert calls == {"measure_text_widths": 2, "launch": 1, "TTFont": 1}
+    before = store.get_page_build(root, "first")["page_build"]
+    after = store.build_layout(root, batch["revision"], "first")["page_build"]
+    assert calls == {"measure_text_widths": 3, "launch": 2, "TTFont": 2}
+    assert before["nodes"] == after["nodes"]
+    assert before["files"]["overview"]["sha256"] == after["files"]["overview"]["sha256"]
+
+
+def test_source_change_after_preflight_still_stops_publication(typography_project, label, project_font, monkeypatch):
+    from smartui_mcp import browser_preview
+
+    store, context = typography_project
+    root = context["project_root"]
+    first = save(store, context, [image_node()], layout_id="first")
+    last = save(store, first, [label], layout_id="last")
+    render = browser_preview.render_page
+
+    def change_font(*args, **kwargs):
+        output = render(*args, **kwargs)
+        project_font.write_bytes(b"changed")
+        return output
+
+    monkeypatch.setattr(browser_preview, "render_page", change_font)
+    with pytest.raises(ProjectError, match=r"last.*已完成.*first.*label.*摘要变化"):
+        store.rebuild_pages(root, last["revision"], ["first", "last"])
+    assert set(store.context(root)["data"]["page_builds"]) == {"first"}
 
 
 def test_group_usage_change_is_a_layout_dependency_without_requiring_component_art(typography_project, label, usage):
@@ -234,11 +308,12 @@ def test_partial_reexport_leaves_only_previous_run_states_stale(project, usage):
 
     assert states(first) == {"required": ["normal", "pressed"], "missing": [], "stale": [],
                              "available": ["normal", "pressed"]}
-    redrawn = record_sample_run(store, store.context(root), "updated", (20, 150, 20, 255))
+    redrawn = record_sample_run(store, store.context(root), "updated", (20, 150, 80, 255))
     partial = store.export_assets(root, redrawn["revision"], "sample", [normal])
     previous = store.get_page_build(root, "screen")
-    assert previous["matches_sources"] and previous["matches_images"] and not previous["matches_component_usage"]
-    assert store.page_dependencies(root)["pages"]["screen"]["stale_reasons"] == ["component_usage_changed"]
+    assert previous["matches_sources"] and not previous["matches_images"] and not previous["matches_component_usage"]
+    assert store.page_dependencies(root)["pages"]["screen"]["stale_reasons"] == [
+        "image_bindings_changed", "component_usage_changed"]
     rebuilt = store.build_layout(root, partial["revision"], "screen")
     assert states(rebuilt) == {"required": ["normal", "pressed"], "missing": [], "stale": ["pressed"],
                                "available": ["normal"]}

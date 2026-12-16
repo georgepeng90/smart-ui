@@ -93,12 +93,7 @@ def _font_path(value, label):
     return path
 
 
-def validate_font(path, expected_sha256=None, *, text=None, label="字体"):
-    """以同一份文件字节核对字体摘要、格式和文本所需字符。"""
-    if text is None:
-        text = ""
-    _string(text, f"{label}.text", allow_empty=True)
-    path = _font_path(str(path) if isinstance(path, Path) else path, f"{label}.font_path")
+def _read_font(path, expected_sha256, label):
     try:
         path = _file_path(str(path), f"{label}.font_path")
         data = path.read_bytes()
@@ -114,14 +109,30 @@ def validate_font(path, expected_sha256=None, *, text=None, label="字体"):
             if font.flavor is not None or not cmap:
                 raise TTLibError("需要包含 Unicode 字符映射的 TTF/OTF 字体")
             glyph_zero = font.getGlyphOrder()[0]
-            missing = sorted({char for char in text if char != "\n" and
-                              cmap.get(ord(char), glyph_zero) == glyph_zero})
     except (OSError, TTLibError, ValueError, KeyError, IndexError, AssertionError, StructError) as error:
         raise ValueError(f"{label} 无法读取字体：{path}；{error}") from error
+    return str(path), digest, cmap, glyph_zero
+
+
+def validate_font(path, expected_sha256=None, *, text=None, label="字体", cache=None):
+    """单次预检可共享字体映射，每个节点仍按自己的文案检查缺字。"""
+    if text is None:
+        text = ""
+    _string(text, f"{label}.text", allow_empty=True)
+    path = _font_path(str(path) if isinstance(path, Path) else path, f"{label}.font_path")
+    key = (path, expected_sha256)
+    if cache is None:
+        info = _read_font(path, expected_sha256, label)
+    else:
+        if key not in cache:
+            cache[key] = _read_font(path, expected_sha256, label)
+        info = cache[key]
+    resolved, digest, cmap, glyph_zero = info
+    missing = sorted({char for char in text if char != "\n" and cmap.get(ord(char), glyph_zero) == glyph_zero})
     if missing:
         detail = ", ".join(f"{char!r} U+{ord(char):04X}" for char in missing)
         raise ValueError(f"{label} 字体 {path} 缺少字符：{detail}")
-    return str(path), digest
+    return resolved, digest
 
 
 def _validate_evidence(evidence, references, label):
@@ -157,6 +168,7 @@ def validate_typography(value, project_root, references, *, verify_fonts=True):
     styles = result["styles"]
     _identifiers(styles, "typography.styles")
     layout = ProjectLayout(project_root)
+    fonts = {}
     for identifier, style in styles.items():
         label = f"typography.styles.{identifier}"
         if verify_fonts:
@@ -186,7 +198,7 @@ def validate_typography(value, project_root, references, *, verify_fonts=True):
             raise ValueError(f"{path_field} 不能依赖 .smartui/ 中的本机文件：{path}")
         if verify_fonts:
             digest = _digest(style["font_sha256"], f"{label}.font_sha256") if "font_sha256" in style else None
-            style["font_path"], style["font_sha256"] = validate_font(path, digest, label=label)
+            style["font_path"], style["font_sha256"] = validate_font(path, digest, label=label, cache=fonts)
         else:
             style["font_path"] = str(path)
             style["font_sha256"] = _digest(style["font_sha256"], f"{label}.font_sha256")

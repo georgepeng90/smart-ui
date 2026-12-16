@@ -252,17 +252,35 @@ def test_comparison_rejects_modified_run_artifacts_before_recording(project, fie
     assert not list((root / "smart-ui" / "previews" / "comparisons").rglob("*.png"))
 
 
-def test_modified_comparison_image_cannot_be_read_or_used_for_feedback(project):
+@pytest.mark.parametrize("image", ["artifact", "comparison"])
+def test_modified_comparison_image_cannot_be_read_or_used_for_feedback(project, image):
     store, context = project
     first = compare(store, context)
     root = Path(context["project_root"])
     before = (root / "smart-ui" / "project.json").read_bytes()
-    Path(first["comparison"]["images"]["comparison"]["path"]).write_bytes(b"modified after comparison")
+    Path(first["comparison"]["images"][image]["path"]).write_bytes(b"modified after comparison")
     with pytest.raises(ProjectError, match="对照图片 SHA-256"):
         store.get_comparison(str(root), first["comparison"]["id"])
     with pytest.raises(ProjectError, match="对照图片 SHA-256"):
         give_feedback(store, first)
     assert (root / "smart-ui" / "project.json").read_bytes() == before
+
+
+def test_rescaling_cannot_resolve_feedback_and_counts_follow_explicit_decisions(project):
+    store, context = project
+    root = context["project_root"]
+    first = compare(store, context)
+    added = give_feedback(store, first)
+    rescaled = compare(store, added, reference_scale=3, artifact_scale=4)
+    comparison_id = rescaled["comparison"]["id"]
+    assert comparison_id == first["comparison"]["id"]
+    assert rescaled["comparison"]["images"]["comparison"]["sha256"] != first["comparison"]["images"]["comparison"]["sha256"]
+    with pytest.raises(ProjectError, match="产物区域"):
+        store.update_feedback(root, rescaled["revision"], added["feedback"]["id"], "resolved", "只调整倍率", comparison_id)
+    second = give_feedback(store, compare(store, rescaled, artifact_region=[2, 0, 4, 3]))
+    assert store.context(root)["data"]["components"]["sample"]["open_feedback_count"] == 2
+    store.update_feedback(root, second["revision"], added["feedback"]["id"], "dismissed", "保留此处差异", comparison_id)
+    assert store.context(root)["data"]["components"]["sample"]["open_feedback_count"] == 1
 
 
 @pytest.mark.parametrize("source", ["reference", "artifact"])

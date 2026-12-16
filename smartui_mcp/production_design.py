@@ -75,7 +75,7 @@ def _validated_sprites(design, *, exported):
     return sprites.values()
 
 
-def design_issue(state, design, *, exported=False):
+def design_issue(state, design, *, exported=False, asset_ids=None):
     try:
         sprites = _validated_sprites(design, exported=exported)
     except ValueError as error:
@@ -83,6 +83,8 @@ def design_issue(state, design, *, exported=False):
     reference = state.get("ui_settings", {}).get("reference_size")
     if design["reference_size"] != reference:
         return f"原设计基准 design.reference_size {design['reference_size']} 与当前 ui_settings.reference_size {reference} 不符"
+    if asset_ids is not None and "sprites" in design:
+        sprites = (sprite for key, sprite in design["sprites"].items() if key in asset_ids)
     for sprite in sprites:
         problem = _layout_issue(state, sprite, reference)
         if problem:
@@ -105,9 +107,9 @@ def bind_design(value, state):
     return design
 
 
-def current_design(state, component_id):
+def current_design(state, component_id, *, asset_ids=None):
     design = state["components"][component_id]["spec"].get("design")
-    problem = design_issue(state, design)
+    problem = design_issue(state, design, asset_ids=asset_ids)
     if problem:
         raise ValueError(f"组件 {component_id}：{problem}，请通过 project_define_component 确定 spec.design")
     return design

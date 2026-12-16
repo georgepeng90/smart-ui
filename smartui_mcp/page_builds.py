@@ -28,24 +28,26 @@ def snapshot_key(root, node, source):
     return f"font-{font_key}{suffix}"
 
 
-def build_page(project_root, build_id, layout_id, layout_sha256, definition, state, *,
-               commit=None, annotate=False, annotation_device=None):
-    """从解析后的输入创建可独立读取的 HTML、PNG、字体及图像证据。"""
+def prepare_page(state, definition, preview, *, annotate, annotation_device):
+    """完成排版和标注预检，结果直接交给构建阶段。"""
+    resolved = resolve_definition(state, definition, preview=preview)
+    if annotate:
+        from .annotation import validate_device
+
+        resolved["annotation_device"] = validate_device(annotation_device, resolved)
+    elif annotation_device is not None:
+        raise ValueError("annotation_device 需要启用 annotate")
+    return resolved
+
+
+def build_page(project_root, layout_id, layout_sha256, resolved, *, preview=None, commit=None):
+    """保存已预检的页面。复制来源时复核摘要，禁止发布预检后被替换的资源。"""
     from .browser_preview import render_page
 
     _identifier(layout_id, "layout_id")
-    if build_id != layout_id:
-        raise ValueError("build_id 必须与 layout_id 一致")
     root = _file_path(str(project_root), "project_root")
-    layout = ProjectLayout(root, state["paths"])
-    resolved = resolve_definition(state, definition)
-    if annotate or annotation_device is not None:
-        from .annotation import validate_device
-
-        if not annotate:
-            raise ValueError("annotation_device 需要启用 annotate")
-        annotation_device = validate_device(annotation_device, resolved)
-        resolved["annotation_device"] = annotation_device
+    layout = ProjectLayout(root)
+    annotate = "annotation_device" in resolved
     destination = layout.persistent(f"previews/pages/{layout_id}")
     with TemporaryDirectory(dir=_temporary_directory(layout.root)) as temporary:
         staging = Path(temporary) / "current"
@@ -76,8 +78,8 @@ def build_page(project_root, build_id, layout_id, layout_sha256, definition, sta
                 raise ValueError(f"节点 {node['id']} 的同一快照资源摘要不一致：{source}")
             node[field] = str(target if shared else copy)
             node["snapshot_key"] = name
-        rendered = (render_page(staging, resolved, annotate=True, annotation_device=annotation_device)
-                    if annotate else render_page(staging, resolved))
+        rendered = render_page(staging, resolved, annotate=annotate,
+                               annotation_device=resolved.get("annotation_device"), preview=preview)
         for key in ("html", "overview", "annotated") if annotate else ("html", "overview"):
             item = deepcopy(rendered[key])
             item["path"] = str(destination / Path(item["path"]).name)
@@ -92,8 +94,8 @@ def build_page(project_root, build_id, layout_id, layout_sha256, definition, sta
         files["inputs"] = {"path": str(destination / inputs.name), "sha256": _sha256(inputs)}
         for node in resolved["nodes"]:
             node["source" if node["kind"] == "image" else "font_path"] = files[node["snapshot_key"]]["path"]
-        record = {"id": build_id, "layout_id": layout_id, "layout_sha256": layout_sha256,
-                  "width": definition["width"], "height": definition["height"], "background": definition["background"],
+        record = {"id": layout_id, "layout_id": layout_id, "layout_sha256": layout_sha256,
+                  "width": resolved["width"], "height": resolved["height"], "background": resolved["background"],
                   "nodes": resolved["nodes"], "files": files, "renderer": rendered["renderer"]}
         record.update({key: deepcopy(resolved[key]) for key in LAYOUT_METADATA if key in resolved})
         return _replace_directory(layout, staging, destination,

@@ -15,7 +15,7 @@ from smartui_mcp.unity_script import SCRIPT_NAME, write_script
 def cli(tmp_path, monkeypatch):
     project = tmp_path / "含空格 Unity 工程 & UI"
     project.mkdir()
-    request = project / "Assets" / "请求 文件" / "unity" / "operations" / ("a" * 32) / "request.json"
+    request = project / "smart-ui" / "unity" / "operations" / ("a" * 32) / "request.json"
     request.parent.mkdir(parents=True)
     request.write_text("{}", encoding="utf-8")
     log = tmp_path / "calls.jsonl"
@@ -46,7 +46,7 @@ if "--detail" in args:
             {"name": "args", "type": "JArray", "required": False},
             {"name": "mode", "type": "String", "required": False},
             {"name": "timeout", "type": "Double", "required": False},
-            {"name": "dry_run", "type": "Boolean", "required": False},
+            {"name": "dry-run", "type": "Boolean", "required": False},
         ],
     }
     if case == "missing":
@@ -58,7 +58,12 @@ if "--detail" in args:
     target = Path(args[args.index("--project-path") + 1])
     if case == "wrong_project":
         target = target.parent / "Different Project"
-    print(json.dumps({"success": True, "data": {"commands": [registration], "target": {"projectPath": str(target)}}}))
+    commands = {"commands": [registration]}
+    if "--result-only" in args:
+        commands["target"] = {"projectPath": str(target)}
+        print(json.dumps({"success": True, "data": commands}))
+    else:
+        print(json.dumps(commands))
 else:
     if case == "timeout":
         import time
@@ -75,15 +80,18 @@ else:
         sys.exit(0)
     path = Path(args[args.index("--file") + 1])
     assert "class PrefabBuild" in path.read_text(encoding="utf-8")
-    receipt = {"request_id": "a" * 32, "result_path": "result.json", "status": "success"}
-    execution = {"success": True, "result": receipt, "diagnostics": []}
-    if case == "pipeline_result":
-        del execution["success"]
+    receipt = {"request_id": "a" * 32, "result_path": "smart-ui/unity/operations/" + "a" * 32 + "/result.json",
+               "status": "success"}
+    execution = {"result": receipt, "diagnostics": [], "compileMs": 16, "executeMs": 2}
+    if case == "wrong_id":
+        receipt["request_id"] = "b" * 32
+    elif case == "wrong_result":
+        receipt["result_path"] = "another/result.json"
     elif case == "inner_failure":
-        execution = {"success": False, "errorDetails": "Compilation failed"}
+        execution = {"success": False, "errors": [{"message": "Compilation failed"}]}
     elif case == "missing_receipt":
         execution["result"] = None
-    print(json.dumps({"success": True, "data": {"success": True, "result": execution}}))
+    print(json.dumps(execution))
 """,
         encoding="utf-8",
     )
@@ -107,19 +115,18 @@ else:
     return UnityCliClient(), project, request, calls
 
 
-@pytest.mark.parametrize("case", ["ok", "pipeline_result"])
-def test_discovers_then_executes_fixed_command(cli, monkeypatch, case):
+def test_discovers_then_executes_fixed_command(cli):
     client, project, request, calls = cli
-    monkeypatch.setenv("SMARTUI_TEST_CLI_CASE", case)
     assert client.execute(project, request) == {
-        "request_id": "a" * 32, "result_path": "result.json", "status": "success",
+        "request_id": "a" * 32, "result_path": request.with_name("result.json").relative_to(project).as_posix(),
+        "status": "success",
     }
     discovery, execute = calls()
     common_args = [
         "--format", "json", "--no-banner", "--non-interactive",
-        "command", "--project-path", str(project), "--timeout", "180",
+        "command", "--project-path", str(project), "--timeout", "180", "--result-only",
     ]
-    assert discovery == [*common_args, "--detail", "full"]
+    assert discovery == [*common_args, "--query", "script run", "--detail", "full"]
     script = Path(execute[execute.index("--file") + 1])
     assert script.is_absolute() and not script.is_relative_to(project)
     assert script.name == "SmartUIBuild.cs"
@@ -179,6 +186,7 @@ def test_discovery_failure_blocks_dispatch(cli, monkeypatch, case, reason):
     [
         ("timeout", "等待超时"), ("editor_failed", "Editor timed out"), ("malformed", "无效的 Unity CLI JSON"),
         ("inner_failure", "Compilation failed"), ("missing_receipt", "缺少有效的 SmartUI 执行回执"),
+        ("wrong_id", "缺少有效的 SmartUI 执行回执"), ("wrong_result", "缺少有效的 SmartUI 执行回执"),
     ],
 )
 def test_execution_failure_preserves_diagnostics_and_does_not_retry(cli, monkeypatch, case, reason):

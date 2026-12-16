@@ -403,7 +403,7 @@ def validate_plan(plan):
         _number(plan[key], "plan." + key, 1, 16384, integer=True)
     if type(plan["nodes"]) is not list or not plan["nodes"]:
         raise ProgramError("plan.nodes 必须是非空数组")
-    nodes, names = {}, set()
+    nodes = {}
     for index, node in enumerate(plan["nodes"]):
         label = f"plan.nodes[{index}]"
         _fields(node, ("key", "name", "kind", "parent"), ("shape", "strokes", "properties", "effects", "mask"), label)
@@ -412,8 +412,6 @@ def validate_plan(plan):
         if key == "root" or key in nodes:
             raise ProgramError(label + ".key 重复或使用保留标识 root")
         _text(node["name"], label + ".name")
-        if node["name"] in names:
-            raise ProgramError(label + ".name 重复")
         _choice(kind, ("shape", "pixel", "group"), label + ".kind")
         if type(parent) is not str or (parent != "root" and nodes.get(parent) != "group"):
             raise ProgramError(label + ".parent 必须是 root 或此前声明的 group key")
@@ -448,7 +446,6 @@ def validate_plan(plan):
             _number(mask["feather"], label + ".mask.feather", 0, 1000)
         node["mask"] = mask
         nodes[key] = kind
-        names.add(node["name"])
     return plan
 
 

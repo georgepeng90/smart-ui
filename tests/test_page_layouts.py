@@ -242,6 +242,12 @@ def test_font_errors_identify_the_node_and_source(typography_project, label, pro
     assert project_bytes(context) == before
 
 
+def test_reused_font_still_reports_missing_character_on_the_correct_node(typography_project, label):
+    store, context = typography_project
+    with pytest.raises(ValueError, match=r"second.*fixture.ttf.*U\+0042"):
+        save(store, context, [label, label | {"id": "second", "text": "B"}])
+
+
 def test_font_changed_since_typography_update_cannot_be_accepted_silently(typography_project, label, project_font):
     store, context = typography_project
     saved = save(store, context, [label])

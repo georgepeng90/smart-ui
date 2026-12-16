@@ -95,6 +95,46 @@ def assert_preflight_rejected(store, context, reason, layers=None):
     assert store.context(context["project_root"]) == context
 
 
+def test_resolving_component_feedback_requires_changes_inside_the_reviewed_crop(project, tmp_path):
+    from smartui_mcp.references import register_reference
+
+    store, context = project
+    root = context["project_root"]
+    reference = tmp_path / "corner.png"
+    Image.new("RGBA", (96, 64), "blue").save(reference)
+    context = store.add_reference(root, context["revision"], register_reference(root, "guide", str(reference)))
+    context = record_source(store, context)
+    crop = [5, 5, 6, 6]
+
+    def compare(context, scale):
+        return store.compare_component(root, context["revision"], "sample", "guide",
+                                       reference_region=crop, artifact_region=crop, artifact_scale=scale)
+
+    first = compare(context, 1)
+    comparison = first["comparison"]
+    feedback = store.record_feedback(root, first["revision"], comparison["id"], "左上圆角偏小", "增大半径", ["ink"])
+    feedback_id = feedback["feedback"]["id"]
+    context = change_spec(store, store.context(root), {"detail_color": "#ffffff"})
+    result = draw_component(root, context["revision"], "sample", ["detail"], store=store)
+    outside = compare(result, 2)
+    other = outside["comparison"]
+    assert other["id"] == comparison["id"]
+    assert other["artifact"]["sha256"] != comparison["artifact"]["sha256"]
+    assert other["images"]["artifact"]["sha256"] == comparison["images"]["artifact"]["sha256"]
+    with pytest.raises(ProjectError, match="产物区域"):
+        store.update_feedback(root, outside["revision"], feedback_id, "resolved", "只修改了其他位置", other["id"])
+    assert store.context(root)["revision"] == outside["revision"]
+
+    context = change_spec(store, store.context(root), {"radius": 14})
+    result = draw_component(root, context["revision"], "sample", ["ink"], store=store)
+    inside = compare(result, 2)
+    assert inside["comparison"]["images"]["artifact"]["sha256"] != comparison["images"]["artifact"]["sha256"]
+    pending = store.update_feedback(root, inside["revision"], feedback_id, "open", "已调整圆角，等待复查", other["id"])
+    resolved = store.update_feedback(root, pending["revision"], feedback_id, "resolved", "已复查左上角", other["id"])
+    assert resolved["feedback"]["applies_to_current_run"]
+    assert store.context(root)["data"]["components"]["sample"]["open_feedback_count"] == 0
+
+
 def test_plan_has_no_backend_or_asset_side_effects(project):
     store, context = project
     result = plan_component(context["project_root"], "sample", store=store)
@@ -145,6 +185,30 @@ def test_missing_backend_records_failure_with_reproducible_inputs(project):
     with pytest.raises(RuntimeError):
         draw_component(context["project_root"], context["revision"], "sample", client=MissingClient(), store=store)
     assert len(list(diagnostic.parent.iterdir())) == 1
+
+
+def test_failed_draw_preserves_each_operation_as_it_finishes(project):
+    store, context = project
+    root = Path(context["project_root"])
+    entries = [{"request": {"id": 1}, "response": {"ok": True, "result": "第一层"}},
+               {"request": {"id": 2}, "error": "执行失败\n请检查输入"}]
+
+    class FailedClient:
+        def session(self, directory, trace):
+            log = directory / "operations.jsonl"
+            for i, entry in enumerate(entries):
+                trace(entry)
+                assert [json.loads(line) for line in log.read_bytes().splitlines()] == entries[:i + 1]
+            raise RuntimeError("模拟中断")
+
+    with pytest.raises(RuntimeError, match="模拟中断"):
+        draw_component(str(root), context["revision"], "sample", client=FailedClient(), store=store)
+    folder = root / ".smartui/diagnostics/sample"
+    record = json.loads((folder / "result.json").read_bytes())
+    log = Path(record["operations_path"])
+    assert log == folder / "operations.jsonl"
+    assert [json.loads(line) for line in log.read_bytes().splitlines()] == entries
+    assert store.context(str(root))["revision"] == context["revision"]
 
 
 def test_real_creation_keeps_only_current_artifact(project):
@@ -294,6 +358,39 @@ def test_same_plan_rechecks_inputs_before_accepting_reuse(project, monkeypatch, 
     assert store.context(root)["data"]["components"]["sample"]["needs_review"]
 
 
+def test_atlas_layout_change_only_blocks_the_sprite_using_that_layout(project, tmp_path):
+    store, context = project
+    root = context["project_root"]
+    image = tmp_path / "placeholder.png"
+    Image.new("RGB", (32, 64)).save(image)
+    context = store.register_image(root, context["revision"], "placeholder", "占位图", str(image),
+                                   {"kind": "imported", "description": "用于设计尺寸"})
+    node = {"id": "size", "kind": "image", "asset_id": "placeholder", "x": 0, "y": 0, "width": 32, "height": 64}
+    basis = {"layout_id": "basis", "node_id": "size"}
+    sprite = {"x": 0, "y": 0, "width": 32, "height": 64, "basis": basis}
+    sprites = {"left": sprite, "right": sprite | {"x": 64, "basis": "独立控件规格"}}
+    store.save_layout(root, context["revision"], "basis", "基准", 400, 160, "#ffffff", [node])
+    context = change_spec(store, store.context(root), {"design": {"sprites": sprites}})
+    context = record_source(store, context)
+    left, right = _export_item("left", 32), _export_item("right", 32, 64)
+    exported = store.export_assets(root, context["revision"], "sample", [left, right])
+    saved = store.save_layout(root, exported["revision"], "menu", "菜单", 400, 160, "#ffffff", [
+        {"kind": "image", "asset_id": "right", "id": "icon", "width": 32, "height": 64, "x": 0, "y": 0}])
+    built = store.build_layout(root, saved["revision"], "menu")
+    changed = store.save_layout(root, built["revision"], "basis", "基准", 400, 160, "#ffffff",
+                                [node | {"width": 34}])
+    query = store.page_dependencies(root)
+    assert query["components"]["sample"]["needs_review"]
+    assert "34×64" in query["assets"]["left"]["source_issue"]["action"]
+    assert query["assets"]["right"]["source_issue"] is None
+    assert query["pages"]["menu"]["status"] == "current"
+    with pytest.raises(ValueError, match="34×64"):
+        plan_component(root, "sample", store=store)
+    with pytest.raises(ValueError, match="34×64"):
+        store.export_assets(root, changed["revision"], "sample", [left, right])
+    store.export_assets(root, changed["revision"], "sample", [right])
+
+
 def test_same_plan_requires_reexport_only_for_changed_atlas_regions(project):
     store, context = project
     root = context["project_root"]
@@ -311,6 +408,31 @@ def test_same_plan_requires_reexport_only_for_changed_atlas_regions(project):
     assert assets["right"]["source_issue"] is None
     store.export_assets(root, result["revision"], "sample", [_export_item("left", 32, 1)])
     assert all(not asset["source_issue"] for asset in store.page_dependencies(root)["assets"].values())
+
+
+def test_duplicate_layer_names_use_keys_for_local_edits_and_keep_export_current(project):
+    store, context = project
+    root = context["project_root"]
+    context = record_source(store, change_spec(store, context, {"ink_name": "底色", "detail_name": "底色"}))
+    old = context["data"]["components"]["sample"]["latest_run"]
+    item = _export_item("button")
+    exported = store.export_assets(root, context["revision"], "sample", [item])
+    saved = store.save_layout(root, exported["revision"], "menu", "菜单", 400, 160, "#ffffff", [
+        {"kind": "image", "asset_id": "button", "id": "action", "width": 96, "height": 64, "x": 0, "y": 0}])
+    store.build_layout(root, saved["revision"], "menu")
+    original = store.context(root)["data"]["images"]["button"]
+    changed = change_spec(store, store.context(root), {"detail_name": "细节"})
+    result = draw_component(root, changed["revision"], "sample", ["detail"], store=store)
+    current = store.context(root)["data"]
+    new = current["components"]["sample"]["latest_run"]
+    assert new["run_id"] != old["run_id"] and new["layer_ids"] == old["layer_ids"]
+    assert new["artifact_hashes"]["preview"] == old["artifact_hashes"]["preview"]
+    names = {n["id"]: n["name"] for n in read_document(new["document"])["nodes"]}
+    assert names[new["layer_ids"]["ink"]] == "底色"
+    assert names[new["layer_ids"]["detail"]] == "细节"
+    assert current["images"]["button"] == original
+    assert store.get_page_build(root, "menu")["is_current"]
+    assert store.build_layout(root, result["revision"], "menu")["is_current"]
 
 
 @pytest.mark.parametrize("key, layers", [

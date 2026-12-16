@@ -116,7 +116,7 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 `layers=["surface"]` 中的值是计划节点 key，不是显示名称或固定角色。可选择形状、像素图层或分组；选择分组只更新该分组自身属性，不隐式包含子树；需要修改子节点时，逐一列出它们的 key。工具比较新计划与上次实际计划，拒绝非目标节点及绘制内容的变化，因此任何参数都可能用于局部调整，前提是它只影响选中范围。
 
-图层的 `name` 可以修改，局部修改时将所有改名图层的 key 放入 `layers`。工具用已登记的 `plan.json` 核对原文件，按原生整数 ID 更新，再用新计划核对候选文件。外部改动源文件或计划会阻止覆盖。画布尺寸、节点 key、类型、父级或顺序变化时使用新组件 ID 创建变体。
+图层的 `name` 可以重复和修改，更新始终按唯一 `key` 定位，局部修改时将所有改名图层的 key 放入 `layers`。工具用已登记的 `plan.json` 核对原文件，按原生整数 ID 更新，再用新计划核对候选文件。外部改动源文件或计划会阻止覆盖。画布尺寸、节点 key、类型、父级或顺序变化时使用新组件 ID 创建变体。
 
 项目上下文与页面依赖查询分别显示两种状态。
 
@@ -137,7 +137,7 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 同一组件与同一参考可以保存多个部位的对照。每对参考区域与产物区域单独保存两张裁切图和一张棋盘背景拼图。用返回的 `comparison_id` 调用 `project_get_comparison` 可以查看该部位的对照和反馈。重绘后按相同区域重建对照会更新该部位的记录。显示倍率只影响拼图的显示尺寸。每份裁切快照和拼图每边最多 8192 像素、每张最多 3200 万像素。工具校验来源和保存文件的摘要。
 
-`project_record_feedback` 分别记录可见现象 `observation` 和建议改动 `suggested_change`。有依据时用 `target_nodes` 关联计划节点 key，用 `rule_ids` 关联风格规则。用 `project_update_feedback` 更新当前状态和复查说明。`open` 表示继续跟进，`resolved` 表示偏差已修正，`dismissed` 表示结束跟进。复查时，沿用该部位的 `comparison_id`，核对原参考图及其区域，再查看当前产物的对应区域。标记 `resolved` 还要求产物预览摘要发生变化。复查状态只保留当前结论。用户风格确认由用户明确给出。
+`project_record_feedback` 分别记录可见现象 `observation` 和建议改动 `suggested_change`。有依据时用 `target_nodes` 关联计划节点 key，用 `rule_ids` 关联风格规则。用 `project_update_feedback` 更新当前状态和复查说明。`open` 表示继续跟进，`resolved` 表示偏差已修正，`dismissed` 表示结束跟进。复查时，沿用该部位的 `comparison_id`，核对原参考图及其区域，再查看当前产物的对应区域。标记 `resolved` 时，原尺寸产物裁图的摘要必须与提出或重新打开该反馈时不同。修改区域外的内容、改变显示倍率或补充 `open` 说明都不会替代这项检查。反馈缺少原区域摘要时，先用 `open` 记录仍有偏差的区域。复查状态只保留当前结论。用户风格确认由用户明确给出。
 
 ## 多产物视觉检查
 
@@ -319,7 +319,7 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 
 ### 控件实例
 
-`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。按控件声明填写公开参数，沿用当前默认值时省略对应参数键，无覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。实例的实际布局宽高须等于控件的固定设计尺寸。
+`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。按控件声明填写公开参数，沿用当前默认值时省略对应参数键，无覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。页面保存和构建时，实例的实际布局宽高须等于控件的固定设计尺寸。调整尺寸时先改控件，随后更新受影响页面的实例。
 
 ```json
 {"id":"confirm","kind":"control","control_id":"button.primary","x":32,"y":100,"width":240,"height":48,
@@ -418,9 +418,11 @@ HTML 可缩放，并可显示安全区、布局框、内容框、可见范围和
 
 `project_page_dependencies(project_root)` 返回当前 `revision`，并按 ID 列出 `components`、`assets`、`text_styles`、`unity_controls` 和 `pages`。组件列出正式导出的 `asset_ids`、直接引用组件的分组位置、当前运行及复查状态。`unity_controls` 列出正式页面直接引用各控件的位置。资产和文字样式包含控件内部的实际预览引用位置。未构建页面也纳入查询。每个页面给出 `not_built`、`stale` 或 `current` 状态及对应原因。过期的正式导出会报告来源组件、导出所用的运行、当前运行及需要执行的动作。
 
-`page_status` 和读取快照的结果分别给出 `matches_layout`、`matches_images`、`matches_typography`、`matches_sources`、`matches_component_usage` 和 `matches_unity_controls`。`matches_bindings` 表示图像与文字样式均匹配，`is_current` 要求各项均匹配。图像来源过期时，仍能读取此前的快照。`component_inputs_changed` 时用 `project_draw_component` 核对绘制计划。产生新运行或图集裁区、主体框变化时，按 `source_issue` 重新导出受影响资产。只绑定 `spec.usage` 的分组可直接应用当前规格。
+`page_status` 和读取快照的结果分别给出 `matches_layout`、`matches_images`、`matches_typography`、`matches_sources`、`matches_component_usage` 和 `matches_unity_controls`。`matches_bindings` 表示图像与文字样式均匹配，`is_current` 要求各项均匹配。图像来源过期时，仍能读取此前的快照。`component_inputs_changed` 时用 `project_draw_component` 核对绘制计划。导出保留原运行作为来源。仅改名等操作产生新运行后，若预览文件摘要、裁区和主体框均未变化且依据仍有效，原图素继续使用。图集只核对所用图素的布局依据，绘制前仍检查整张图集。依赖查询按当前布局列出 `sources_stale` 与 `source_issues`，已保存快照仍按构建时的节点报告来源状态。只绑定 `spec.usage` 的分组可直接应用当前规格。
 
 `project_rebuild_pages(project_root, expected_revision, layout_ids)` 接收非空且无重复的布局 ID 列表。工具先预检所有目标及其构建输入，再按指定顺序逐页发布。成功返回 `completed_layout_ids` 和当前 `revision`。预检失败时不会发布页面。渲染或发布中途失败时停止，错误报告给出失败页面、已完成页面、当前 revision 及原因，便于修正后从对应页面继续。
+
+集中重建预检时完成排版，构建直接使用该结果。一次请求内共享字体字符映射和 Chromium 进程，逐节点检查缺字，每次测量和截图使用独立的浏览器上下文。发布前复制资源时再次核对摘要。
 
 已有页面沿用上次构建的标注开关和 `annotation_device`，包括明确关闭设备示意或只输出干净稿的设置；首次构建默认输出标注及设备示意。保留的设备背景节点在预检时按当前布局校验，引用失效会明确报错。需要改变交付设置时，通过 `project_build_layout` 显式指定后再批量更新。
 

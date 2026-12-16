@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .browser_preview import render_page
+from .browser_preview import PreviewSession, render_page
 from .image_assets import _replace_directory
 from .layout import ProjectLayout
 from .layout_constraints import validate_insets
@@ -109,7 +109,7 @@ def preview_layout_variants(store, project_root, expected_revision, layout_id, v
     if not isinstance(variants, list) or not variants:
         raise ProjectError("variants 必须是非空场景列表")
     root = store._root(project_root)
-    with store._lock(root):
+    with store._lock(root), PreviewSession() as preview:
         state, revision = store._read(root)
         store._revision(root, expected_revision, revision)
         page = state["layouts"].get(layout_id)
@@ -131,7 +131,7 @@ def preview_layout_variants(store, project_root, expected_revision, layout_id, v
                 if isinstance(variant, dict) and isinstance(variant.get("id"), str):
                     label += f" ({variant['id']})"
                 definition = _variant_definition(page["definition"], variant, identifiers)
-                resolved = resolve_definition(state, definition)
+                resolved = resolve_definition(state, definition, preview=preview)
                 require_current_page_sources(state, {"id": layout_id, "definition": definition}, source_issues)
                 prepared.append((variant["id"], definition, resolved, _scene_resources(root, resolved)))
 
@@ -141,7 +141,7 @@ def preview_layout_variants(store, project_root, expected_revision, layout_id, v
                 label = identifier
                 relative = Path("scenes") / identifier
                 output = staging / relative
-                rendered = render_page(output, resolved)
+                rendered = render_page(output, resolved, preview=preview)
                 files = {kind: {**rendered[kind], "path": Path(rendered[kind]["path"]).name}
                          for kind in ("html", "overview")}
                 report = {**base, "id": identifier, "definition": definition, "resources": resources,

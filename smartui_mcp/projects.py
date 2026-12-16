@@ -50,6 +50,20 @@ def _capture_style_inputs(run, style):
     run["guidance_sha256"] = _guidance_sha256(style)
 
 
+def _current_preview(component, needs_review):
+    if needs_review:
+        return None
+    run = component["latest_run"]
+    return run["run_id"], run["artifact_hashes"].get("preview")
+
+
+def _comparison_is_current(state, comparison, preview):
+    reference, artifact = comparison["reference"], comparison["artifact"]
+    current = state["references"].get(reference["id"])
+    return bool(current and current["sha256"] == reference["sha256"]
+                and preview == (artifact["run_id"], artifact["sha256"]))
+
+
 def plan_inputs_sha256(state, component, parameters_sha256):
     """把一次等价计划核验限定到该次运行和本次实际绘制输入。"""
     spec = component["spec"]
@@ -706,20 +720,24 @@ class ProjectStore:
         return self._layout_result(self.context(project_root), layout_id)
 
     def build_layout(self, project_root, expected_revision, layout_id, *, annotate=True, annotation_device=None):
+        from .browser_preview import PreviewSession
+        from .page_builds import prepare_page
         from .page_dependencies import asset_source_issues, require_current_page_sources
 
         _identifier(layout_id, "layout_id")
         root = self._root(project_root)
-        with self._lock(root):
+        with self._lock(root), PreviewSession() as preview:
             state, revision = self._read(root)
             self._revision(root, expected_revision, revision)
             page = state["layouts"].get(layout_id)
             if page is None:
                 raise ProjectError(f"页面布局不存在：{layout_id}")
             require_current_page_sources(state, page, asset_source_issues(state))
-            return self._build_layout_locked(root, state, page, annotate=annotate, annotation_device=annotation_device)
+            resolved = prepare_page(state, page["definition"], preview, annotate=annotate,
+                                    annotation_device=annotation_device)
+            return self._build_layout_locked(root, state, page, resolved, preview)
 
-    def _build_layout_locked(self, root, state, page, *, annotate, annotation_device=None):
+    def _build_layout_locked(self, root, state, page, resolved, preview):
         from .page_builds import build_page
 
         layout_id = page["id"]
@@ -729,8 +747,7 @@ class ProjectStore:
             state.setdefault("page_builds", {})[layout_id] = record
             return self._write(root, state)
 
-        context = build_page(root, layout_id, layout_id, page["sha256"], page["definition"], state,
-                             commit=commit, annotate=annotate, annotation_device=annotation_device)
+        context = build_page(root, layout_id, page["sha256"], resolved, preview=preview, commit=commit)
         return self._page_build_result(context, layout_id)
 
     def page_dependencies(self, project_root):
@@ -739,9 +756,9 @@ class ProjectStore:
         return page_dependencies(self.context(project_root))
 
     def rebuild_pages(self, project_root, expected_revision, layout_ids):
-        from .annotation import validate_device
+        from .browser_preview import PreviewSession
+        from .page_builds import prepare_page
         from .page_dependencies import asset_source_issues, require_current_page_sources
-        from .page_layouts import resolve_definition
 
         if not isinstance(layout_ids, list) or not layout_ids:
             raise ProjectError("layout_ids 必须是非空的页面布局 ID 列表")
@@ -751,26 +768,23 @@ class ProjectStore:
             raise ProjectError("layout_ids 不能包含重复的页面布局 ID")
 
         root = self._root(project_root)
-        with self._lock(root):
+        with self._lock(root), PreviewSession() as preview:
             state, revision = self._read(root)
             self._revision(root, expected_revision, revision)
             missing = [layout_id for layout_id in layout_ids if layout_id not in state["layouts"]]
             if missing:
                 raise ProjectError(f"页面布局不存在：{', '.join(missing)}")
             asset_issues = asset_source_issues(state)
-            build_options = {}
+            prepared = {}
             for layout_id in layout_ids:
                 page = state["layouts"][layout_id]
                 require_current_page_sources(state, page, asset_issues)
                 try:
-                    resolved = resolve_definition(state, page["definition"])
                     previous = state.get("page_builds", {}).get(layout_id)
                     annotate = previous is None or "annotated" in previous["files"]
                     device = previous.get("annotation_device") if previous is not None else None
-                    build_options[layout_id] = {
-                        "annotate": annotate,
-                        "annotation_device": validate_device(device, resolved) if annotate else None,
-                    }
+                    prepared[layout_id] = prepare_page(state, page["definition"], preview, annotate=annotate,
+                                                       annotation_device=device)
                 except (ValueError, OSError) as error:
                     raise ProjectError(f"页面 {layout_id} 的构建输入未通过预检：{error}") from error
 
@@ -778,7 +792,7 @@ class ProjectStore:
             for layout_id in layout_ids:
                 try:
                     result = self._build_layout_locked(root, state, state["layouts"][layout_id],
-                                                      **build_options[layout_id])
+                                                       prepared.pop(layout_id), preview)
                 except (ValueError, OSError, RuntimeError) as error:
                     raise ProjectError(f"重建页面 {layout_id} 失败；已完成 layout_ids：{completed}；"
                                        f"当前 revision：{revision}；{error}") from error
@@ -926,7 +940,6 @@ class ProjectStore:
 
         feedback_id = uuid4().hex
         def change(state):
-            self._check_comparison_images(state, comparison_id)
             self._require_current_comparison(state, comparison_id)
             add_feedback(state, feedback_id, comparison_id, observation, suggested_change,
                          [] if target_nodes is None else target_nodes, [] if rule_ids is None else rule_ids, source)
@@ -939,7 +952,6 @@ class ProjectStore:
         from .feedback import update_feedback
 
         def change(state):
-            self._check_comparison_images(state, comparison_id)
             self._require_current_comparison(state, comparison_id)
             update_feedback(state, feedback_id, status, comment, comparison_id, source)
         context = self._update(project_root, expected_revision, change)
@@ -947,12 +959,15 @@ class ProjectStore:
                 "feedback": context["data"]["feedback"][feedback_id]}
 
     def _require_current_comparison(self, state, comparison_id):
+        from .page_dependencies import component_needs_review
         from .references import _sha256
 
-        comparison = self._context(Path("."), state, "")["data"]["comparisons"][comparison_id]
-        if not comparison["is_current"]:
+        comparison = self._check_comparison_images(state, comparison_id)
+        component = state["components"][comparison["component_id"]]
+        needs_review = component_needs_review(state, component, spec_sha256(state["style"]["parameters"]))
+        if not _comparison_is_current(state, comparison, _current_preview(component, needs_review)):
             raise ProjectError("对照已不匹配当前组件或参考，请重新对照后记录反馈")
-        self._run_artifact(state["components"][comparison["component_id"]]["latest_run"], "preview")
+        self._run_artifact(component["latest_run"], "preview")
         reference = state["references"][comparison["reference"]["id"]]
         source = Path(reference["source"])
         try:
@@ -994,6 +1009,7 @@ class ProjectStore:
                 raise ProjectError(f"无法读取对照图片：{path}；{error}") from error
             if _sha(payload) != item["sha256"]:
                 raise ProjectError(f"对照图片 SHA-256 不符：{path}")
+        return record
 
     @staticmethod
     def _comparison_result(context, comparison_id):
@@ -1193,32 +1209,25 @@ class ProjectStore:
         parameters = spec_sha256(data["style"]["parameters"])
         guidance = _guidance_sha256(data["style"])
 
-        def matches_current_preview(component_id, run_id, sha256):
-            component = data["components"][component_id]
-            latest = component["latest_run"]
-            return bool(latest and not component["needs_review"] and latest["run_id"] == run_id
-                        and latest["artifact_hashes"].get("preview") == sha256)
-
+        previews = {}
         for component_id, component in data["components"].items():
             component["needs_review"] = component_needs_review(data, component, parameters)
+            previews[component_id] = _current_preview(component, component["needs_review"])
             latest = component["latest_run"]
             component["style_review"] = bool(latest and (
                 latest["guidance_sha256"] != guidance if "guidance_sha256" in latest
                 else latest["style_sha256"] != style_sha256(data["style"])))
-            component["open_feedback_count"] = sum(
-                item["status"] == "open" and data["comparisons"][item["comparison_id"]]["component_id"] == component_id
-                for item in data.get("feedback", {}).values())
+            component["open_feedback_count"] = 0
         for comparison in data.get("comparisons", {}).values():
-            reference, artifact = comparison["reference"], comparison["artifact"]
-            current_reference = data["references"].get(reference["id"])
-            comparison["is_current"] = bool(current_reference and current_reference["sha256"] == reference["sha256"]
-                and matches_current_preview(comparison["component_id"], artifact["run_id"], artifact["sha256"]))
+            comparison["is_current"] = _comparison_is_current(data, comparison, previews[comparison["component_id"]])
         for check in data.get("visual_checks", {}).values():
             for item in check["items"]:
-                item["is_current"] = matches_current_preview(item["component_id"], item["run"]["run_id"], item["sha256"])
+                item["is_current"] = previews[item["component_id"]] == (item["run"]["run_id"], item["sha256"])
             check["is_current"] = all(item["is_current"] for item in check["items"])
         for feedback in data.get("feedback", {}).values():
             comparison = data["comparisons"][feedback["comparison_id"]]
+            if feedback["status"] == "open":
+                data["components"][comparison["component_id"]]["open_feedback_count"] += 1
             reference = comparison["reference"]
             feedback["applies_to_current_run"] = (
                 comparison["is_current"] and feedback["reviewed_artifact_sha256"] == comparison["artifact"]["sha256"]
@@ -1230,7 +1239,7 @@ class ProjectStore:
                     asset = data["images"][node["asset_id"]]
                     node["is_current"] = node["sha256"] == asset["sha256"]
                 elif node["kind"] == "component":
-                    node["is_current"] = matches_current_preview(node["component_id"], node["run"]["run_id"], node["sha256"])
+                    node["is_current"] = previews[node["component_id"]] == (node["run"]["run_id"], node["sha256"])
             composition["is_current"] = all(node["is_current"] for node in composition["nodes"] if node["kind"] != "text")
         usage = {key: [] for key in data["typography"]["styles"]} if data["typography"] is not None else {}
         for layout_id, page in data.get("layouts", {}).items():

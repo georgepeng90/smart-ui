@@ -15,7 +15,7 @@ from PIL import Image, __version__ as PILLOW_VERSION
 from .comparisons import RUN_FIELDS, _check_output_size, _open_verified_image
 from .image_assets import _file_path, verify_image_record
 from .layout import ProjectLayout, UNITY_SPRITES
-from .page_dependencies import component_needs_review
+from .page_dependencies import drawing_inputs_changed
 from .production_design import check_artwork_size, check_export_region, current_design, export_design
 from .projects import spec_sha256
 from .references import _sha256, _temporary_directory
@@ -239,8 +239,12 @@ def prepare_exports(project_root, paths, state, component_id, exports):
     if not isinstance(exports, list) or not 1 <= len(exports) <= 64:
         raise ValueError("exports 必须包含 1 到 64 项导出定义")
     source_path, source = _source(layout, state, component_id)
-    design = current_design(state, component_id)
-    if component_needs_review(state, state["components"][component_id], spec_sha256(state["style"]["parameters"])):
+    for index, item in enumerate(exports):
+        if not isinstance(item, dict) or not _FIELDS <= item.keys() or item.keys() - _FIELDS - {"slice_sample_size"}:
+            raise ValueError(f"exports[{index}] 必须包含 {sorted(_FIELDS)}，可选 slice_sample_size")
+        _identifier(item["asset_id"], f"exports[{index}].asset_id")
+    design = current_design(state, component_id, asset_ids={item["asset_id"] for item in exports})
+    if drawing_inputs_changed(state, state["components"][component_id], spec_sha256(state["style"]["parameters"])):
         raise ValueError(f"组件 {component_id} 的绘制输入已变化，请调用 project_draw_component 核对计划后再导出")
     manifest_path = _manifest_path(layout, component_id)
     previous_export = state.get("exports", {}).get(component_id)
@@ -272,10 +276,7 @@ def prepare_exports(project_root, paths, state, component_id, exports):
         snapshot = original.copy()
     with snapshot as image:
         for index, item in enumerate(exports):
-            if not isinstance(item, dict) or not _FIELDS <= item.keys() or item.keys() - _FIELDS - {"slice_sample_size"}:
-                raise ValueError(f"exports[{index}] 必须包含 {sorted(_FIELDS)}，可选 slice_sample_size")
             asset_id = item["asset_id"]
-            _identifier(asset_id, f"exports[{index}].asset_id")
             for key in ("name", "state", "purpose"):
                 _text(item[key], f"exports[{index}].{key}")
             target, relative = _production_path(layout, item["output_path"])

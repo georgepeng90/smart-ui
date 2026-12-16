@@ -8,10 +8,10 @@ from uuid import uuid4
 
 from .layout import ProjectLayout, UNITY_SPRITES
 from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
-from .unity import UnityStore, _asset_ids, _contract, _fields
+from .unity import UnityStore, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
 from .unity_contract import ControlDefinition, parse_model
-from .unity_prefabs import _is_file_id, inspect_prefab
+from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
 
 
 CONSTRUCTION = "unity/construction.json"
@@ -179,12 +179,8 @@ class UnityBuildStore:
         self.cli = cli if cli is not None else UnityCliClient()
 
     def _read(self, root):
-        from .unity_recipes import resolve_recipes
         source, source_revision, registry, registry_revision = self.unity._read(root)
         construction, revision = read_construction(root)
-        controls = resolve_recipes({key: item["definition"] for key, item in registry["controls"].items()},
-                                   construction["recipes"], source)
-        source["unity_controls"] = controls
         return source, source_revision, registry, registry_revision, construction, revision
 
     @staticmethod
@@ -202,11 +198,10 @@ class UnityBuildStore:
         with self.projects._lock(root):
             source, source_revision, _, registry_revision, construction, revision = self._read(root)
             operations = []
-            directory = ProjectLayout(root).persistent(OPERATIONS)
-            if directory.exists():
-                for path in sorted(directory.glob("*/operation.json")):
-                    _, operation, _ = self._operation(root, path.parent.name)
-                    operations.append({key: operation[key] for key in ("request_id", "status", "operation", "error")})
+            layout = ProjectLayout(root)
+            for path in sorted(layout.persistent(OPERATIONS).glob("*/operation.json")):
+                operation = self._operation_record(layout, path.parent.name)
+                operations.append({key: operation[key] for key in ("request_id", "status", "operation", "error")})
             return {"revision": revision, "source_revision": source_revision, "registry_revision": registry_revision,
                     "construction": construction, "data_root": ProjectLayout(root).data_root,
                     "controls": source["unity_controls"], "operations": operations,
@@ -223,8 +218,7 @@ class UnityBuildStore:
 
     def define_recipe(self, project_root, expected_revision, control_id, recipe,
                       definition=None, expected_registry_revision=None):
-        from .unity_recipes import parse_recipe, resolve_recipes
-        from .page_layouts import resolve_definition
+        from .unity_recipes import parse_recipe, validate_control_update
         root = self.projects._root(project_root)
         _identifier(control_id, "control_id")
         recipe = parse_recipe(recipe)
@@ -244,16 +238,11 @@ class UnityBuildStore:
             elif control_id not in registry["controls"]:
                 raise ProjectError(f"请先定义公开控件：{control_id}")
             construction["recipes"][control_id] = recipe
-            source["unity_controls"] = resolve_recipes(
-                {key: item["definition"] for key, item in registry["controls"].items()}, construction["recipes"], source)
-            for key, page in source["layouts"].items():
-                try:
-                    resolve_definition(source, page["definition"])
-                except ValueError as error:
-                    raise ProjectError(f"控件修改使页面 {key} 无效：{error}") from error
+            validate_control_update(source, registry, construction["recipes"], control_id)
             if definition is not None:
                 registered = self.unity._write(root, source, source_revision, registry,
-                                               {ProjectLayout(root).persistent(CONSTRUCTION): _bytes(construction)})
+                                               {ProjectLayout(root).persistent(CONSTRUCTION): _bytes(construction)},
+                                               include_catalog=False)
                 return {"revision": spec_sha256(construction), "construction": deepcopy(construction),
                         "registry_revision": registered["revision"]}
             return self._save(root, construction)
@@ -378,11 +367,14 @@ class UnityBuildStore:
             for dependency in graph[key]:
                 closure[key].update(closure[dependency])
         # 先构建并登记控件，再单独构建页面；不让页面引用尚未核对的对象身份。
-        issues = self.unity._prefab_issues(root, registry, effective, written_controls=written_controls)
-        for key in ordered:
-            if key not in control_ids and key in issues:
-                raise ProjectError(f"请先构建或核对依赖控件 {key}：{issues[key]['message']}")
-        dependencies = [key for key in ordered if key not in control_ids and recipes[key]["kind"] != "external"]
+        dependencies = [key for key in ordered if key not in control_ids]
+        if check_dependency_inputs:
+            issues = self.unity._prefab_issues(root, registry, effective, dependencies,
+                                               written_controls=written_controls)
+            for key in dependencies:
+                if key in issues:
+                    raise ProjectError(f"请先构建或核对依赖控件 {key}：{issues[key]['message']}")
+        dependencies = [key for key in dependencies if recipes[key]["kind"] != "external"]
         if check_dependency_inputs and dependencies:
             current = self._request(root, source, registry, construction, dependencies, [], "plan", request_id,
                                      check_dependency_inputs=False, written_controls=written_controls)
@@ -433,7 +425,7 @@ class UnityBuildStore:
         for asset_ids, style_ids in direct_resources.values():
             extra_assets.update(asset_ids)
             extra_styles.update(style_ids)
-        # 继承树内部的资源用于验证和参数覆盖；声明之外的实际节点引用也必须核对。
+        # 构建只收集实际节点、状态和覆盖使用的图文，目录展示图仅在引用时导入。
         from .component_usage import get_usage
         from .page_layouts import iter_layout_nodes
         control_resources, control_inputs = {}, {}
@@ -441,8 +433,6 @@ class UnityBuildStore:
             item = resolved[key]
             nodes = list(iter_layout_nodes(item["nodes"]))
             assets, styles = self._resource_ids(nodes, [], item["button"], resolved)
-            assets.update(_asset_ids(effective[key]))
-            styles.update(effective[key]["text_style_ids"])
             control_resources[key] = assets, styles
             control_inputs[key] = {
                 "definition": _contract(effective[key]), "recipe": item["dependencies"], "path": controls[key]["path"],
@@ -453,10 +443,8 @@ class UnityBuildStore:
             }
             extra_assets.update(assets)
             extra_styles.update(styles)
-        definitions = [effective[key] for key in ordered]
-        definitions.append({"asset_ids": [], "preview_asset_id": None, "states": {},
-                            "text_style_ids": sorted(extra_styles), "source_component_ids": []})
-        resources = self.unity._sources(root, definitions, source, extra_assets)
+        components = {component for key in ordered for component in effective[key]["source_component_ids"]}
+        resources = self.unity._sources(root, source, extra_assets, extra_styles, components)
         assets, fonts, font_inputs = resources["assets"], {}, {}
         for key, asset in assets.items():
             asset.setdefault("geometry", None)
@@ -549,43 +537,90 @@ class UnityBuildStore:
             assets.update(button["states"].values())
         return assets, styles
 
-    def _operation(self, root, request_id):
+    @staticmethod
+    def _operation_record(layout, request_id):
         if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
             raise ProjectError("request_id 必须是准备请求时返回的 32 位标识")
-        layout = ProjectLayout(root)
-        directory = layout.persistent(f"{OPERATIONS}/{request_id}")
         try:
             record = json.loads(layout.persistent(f"{OPERATIONS}/{request_id}/operation.json").read_bytes())
+            if (not isinstance(record, dict) or type(record.get("schema_version")) is not int
+                    or record["schema_version"] != 1 or record["request_id"] != request_id
+                    or record["operation"] not in _RESULT_TARGET_STATES or "error" not in record
+                    or record["status"] not in ("prepared", "running", "indeterminate", "reconcile_required",
+                                                "completed", "failed")):
+                raise ProjectError(f"Unity 执行记录身份或状态无效：{request_id}")
+            return record
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ProjectError(f"无法读取 Unity 执行记录 {request_id}：{error}") from error
+
+    @staticmethod
+    def _request_file(layout, record):
+        request_id = record["request_id"]
+        try:
             data = layout.persistent(f"{OPERATIONS}/{request_id}/request.json").read_bytes()
             request = json.loads(data)
-            if not isinstance(record, dict) or not isinstance(request, dict):
-                raise ProjectError("Unity 请求和执行记录必须是 JSON 对象")
+            if not isinstance(request, dict):
+                raise ProjectError("Unity 请求必须是 JSON 对象")
             if (type(request.get("schema_version")) is not int or request["schema_version"] != 2
                     or request.get("data_root") != layout.data_root
                     or request.get("project_file") != layout.relative(layout.project_file)
                     or request.get("result_path") != layout.persistent_relative(f"{OPERATIONS}/{request_id}/result.json")):
                 raise ProjectError("Unity 请求的 schema_version 或项目数据路径不一致")
-            if record["request_id"] != request_id or request["request_id"] != request_id or _sha(data) != record["request_sha256"]:
-                raise ProjectError("执行请求身份或摘要不一致")
-            return directory, record, request
+            if (request["request_id"] != request_id or request["operation"] != record["operation"]
+                    or _sha(data) != record["request_sha256"]):
+                raise ProjectError(f"执行请求身份或摘要不一致：{request_id}")
+            return request
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ProjectError(f"无法读取 Unity 请求 {request_id}：{error}") from error
 
-    def _ensure_idle(self, root, except_id=None, *, asset_ids=None):
-        directory = ProjectLayout(root).persistent(OPERATIONS)
-        if directory.exists():
-            for path in directory.glob("*/operation.json"):
-                _, record, request = self._operation(root, path.parent.name)
-                if (record["request_id"] != except_id
-                        and record["status"] in ("running", "indeterminate", "reconcile_required")
-                        and (asset_ids is None or asset_ids.intersection(request["assets"]))):
-                    raise ProjectError(f"Unity 请求 {record['request_id']} 尚未核对，必须先 reconcile，不能重放构建")
+    def _operation(self, root, request_id):
+        layout = ProjectLayout(root)
+        record = self._operation_record(layout, request_id)
+        return layout.persistent(f"{OPERATIONS}/{request_id}"), record, self._request_file(layout, record)
 
-    @staticmethod
-    def _guard(record, source_revision, registry_revision, construction_revision):
-        if (record["source_revision"], record["registry_revision"], record["construction_revision"]) != (
-                source_revision, registry_revision, construction_revision):
-            raise ProjectError("Unity 请求准备后项目、控件目录或制作定义已改变；不得使用过期请求")
+    def _ensure_idle(self, root, except_id=None, *, asset_ids=None):
+        layout = ProjectLayout(root)
+        for path in layout.persistent(OPERATIONS).glob("*/operation.json"):
+            if path.parent.name == except_id:
+                continue
+            record = self._operation_record(layout, path.parent.name)
+            if record["status"] not in ("running", "indeterminate", "reconcile_required"):
+                continue
+            if asset_ids is not None and not asset_ids.intersection(self._request_file(layout, record)["assets"]):
+                continue
+            raise ProjectError(f"Unity 请求 {record['request_id']} 尚未核对，必须先 reconcile，不能重放构建")
+
+    def _current_inputs(self, root, record, request, *, executed):
+        """资料发生变化时只复核请求范围。执行后再由回执核对本次写出的文件。"""
+        source, source_revision, registry, registry_revision, construction, revision = self._read(root)
+        control_ids = [target["id"] for target in request["targets"] if target["kind"] != "page"]
+        if (source_revision, registry_revision, revision) == (
+                record["source_revision"], record["registry_revision"], record["construction_revision"]):
+            # 直接修改工程里的依赖 Prefab 不会改变 SmartUI 资料版本。
+            if executed:
+                for key in request["controls"].keys() - set(control_ids):
+                    verify_prefab(root, registry["controls"][key]["prefab"]["file"])
+            return source, source_revision, registry
+
+        page_ids = [target["id"] for target in request["targets"] if target["kind"] == "page"]
+        if record["bindings"] != {key: construction["bindings"].get(key, {}) for key in page_ids}:
+            raise ProjectError("Unity 请求所选页面的业务绑定已改变")
+        current = self._request(root, source, registry, construction, control_ids, page_ids,
+                                request["operation"], request["request_id"],
+                                written_controls=set(control_ids) if executed else ())
+        if not executed:
+            if request.get("adopt_matching"):
+                current["adopt_matching"] = True
+            if current != request:
+                raise ProjectError("Unity 目标、依赖或预期文件状态已改变，不得使用过期请求")
+        else:
+            fields = ("kind", "id", "path", "direct_sha256", "dependency_sha256")
+            if (current["project_id"] != request["project_id"] or current["controls"] != request["controls"]
+                    or any(before[field] != after[field]
+                           for before, after in zip(request["targets"], current["targets"], strict=True)
+                           for field in fields)):
+                raise ProjectError("Unity 执行期间目标或依赖的制作输入已改变")
+        return source, source_revision, registry
 
     def execute(self, project_root, request_id):
         root = self.projects._root(project_root)
@@ -593,28 +628,25 @@ class UnityBuildStore:
             directory, record, request = self._operation(root, request_id)
             if record["status"] != "prepared":
                 raise ProjectError(f"请求 {request_id} 状态为 {record['status']}，只能查询和 reconcile，不可重复执行")
-            _, source_revision, _, registry_revision, _, revision = self._read(root)
-            self._guard(record, source_revision, registry_revision, revision)
             self._ensure_idle(root, request_id)
+            self._current_inputs(root, record, request, executed=False)
             record["status"] = "running"
             self.projects._publish_batch(ProjectLayout(root), {directory / "operation.json": _bytes(record)})
-        # Unity 调用可能较长；不占用项目写锁，登记时重新核对所有输入版本。
+        # Unity 执行时释放项目写锁，登记前再核对所选目标及依赖。
+        status, message = "indeterminate", "Unity CLI 已结束，同一次请求尚无结果文件"
         try:
             self.cli.execute(root, directory / "request.json")
         except UnityCliError as error:
+            status, message = ("indeterminate" if error.indeterminate else "failed"), str(error)
+        result_path = directory / "result.json"
+        if not result_path.is_file():
             with self.projects._lock(root):
-                directory, record, _ = self._operation(root, request_id)
-                if record["status"] == "running":
-                    record.update(status="indeterminate" if error.indeterminate else "failed", error=str(error))
-                    self.projects._publish_batch(ProjectLayout(root), {directory / "operation.json": _bytes(record)})
-            if not (directory / "result.json").is_file():
-                return {"request_id": request_id, "status": record["status"], "error": record["error"]}
-        else:
-            with self.projects._lock(root):
-                directory, record, _ = self._operation(root, request_id)
-                if record["status"] == "running" and not (directory / "result.json").is_file():
-                    record.update(status="indeterminate", error="Unity CLI 已结束，同一次请求尚无结果文件")
-                    self.projects._publish_batch(ProjectLayout(root), {directory / "operation.json": _bytes(record)})
+                layout = ProjectLayout(root)
+                record = self._operation_record(layout, request_id)
+                if record["status"] == "running" and not result_path.is_file():
+                    record.update(status=status, error=message)
+                    self.projects._publish_batch(layout, {directory / "operation.json": _bytes(record)})
+                    return {"request_id": request_id, "status": status, "error": message}
         return self.reconcile(project_root, request_id)
 
     def reconcile(self, project_root, request_id):
@@ -640,21 +672,7 @@ class UnityBuildStore:
                     raise ProjectError("Unity 结果与本次请求的身份或摘要不符")
                 if result.get("status") not in ("success", "failed") or not isinstance(result.get("targets"), list):
                     raise ProjectError("Unity 结果状态或目标列表无效")
-                source, source_revision, registry, registry_revision, construction, revision = self._read(root)
-                self._guard(record, record["source_revision"], registry_revision, revision)
-                if source_revision != record["source_revision"]:
-                    control_ids = [target["id"] for target in request["targets"] if target["kind"] != "page"]
-                    page_ids = [target["id"] for target in request["targets"] if target["kind"] == "page"]
-                    current = self._request(root, source, registry, construction, control_ids, page_ids,
-                                            request["operation"], request_id, written_controls=set(control_ids))
-                    fields = ("kind", "id", "path", "direct_sha256", "dependency_sha256")
-                    # 已选目标的文件和生成资源可能由本次执行更新，只比较制作输入。
-                    if current["project_id"] != request["project_id"] or any(
-                        before[field] != after[field]
-                        for before, after in zip(request["targets"], current["targets"], strict=True)
-                        for field in fields
-                    ):
-                        raise ProjectError("Unity 执行期间目标或依赖的制作输入已改变")
+                source, source_revision, registry = self._current_inputs(root, record, request, executed=True)
                 effective = self.unity._effective(registry, source)
                 expected = {(item["kind"], item["id"]): item for item in request["targets"]}
                 seen = set()
@@ -703,7 +721,7 @@ class UnityBuildStore:
                               result_sha256=_sha(data), error=result.get("error"))
                 artifacts = {directory / "operation.json": _bytes(record)}
                 if request["operation"] != "plan":
-                    self.unity._write(root, source, source_revision, registry, artifacts)
+                    self.unity._write(root, source, source_revision, registry, artifacts, include_catalog=False)
                 else:
                     self.projects._publish_batch(ProjectLayout(root), artifacts)
                 return {"request_id": request_id, "status": record["status"], "result": result,

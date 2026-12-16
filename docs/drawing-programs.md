@@ -28,7 +28,7 @@ def build(parameters, spec, component_id):
 
 ## 计划与节点
 
-顶层字段为 `schema_version:1`、整数 `width/height` 和 `nodes`。节点从底向上排列，父分组先声明。每个节点必须有唯一 `key`、`name`、`kind` 和 `parent`；`parent` 为 `root` 或此前声明的 group key。原生整数 ID 由执行结果记录，不能将它当作项目 key。
+顶层字段为 `schema_version:1`、整数 `width/height` 和 `nodes`。节点从底向上排列，父分组先声明。每个节点必须有 `key`、`name`、`kind` 和 `parent`。`key` 在计划内唯一，显示名称 `name` 可重复；`parent` 为 `root` 或此前声明的 group key。原生整数 ID 由执行结果记录，不能将它当作项目 key。
 
 | 节点类型 | 制作内容 |
 | --- | --- |
