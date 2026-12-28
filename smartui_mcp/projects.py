@@ -57,6 +57,19 @@ def _current_preview(component, needs_review):
     return run["run_id"], run["artifact_hashes"].get("preview")
 
 
+def _component_reviews(state):
+    from .page_dependencies import component_needs_review
+
+    parameters = spec_sha256(state["style"]["parameters"])
+    guidance = _guidance_sha256(state["style"])
+    for key, component in state["components"].items():
+        latest = component["latest_run"]
+        style_review = bool(latest and (
+            latest["guidance_sha256"] != guidance if "guidance_sha256" in latest
+            else latest["style_sha256"] != style_sha256(state["style"])))
+        yield key, component, component_needs_review(state, component, parameters), style_review
+
+
 def _comparison_is_current(state, comparison, preview):
     reference, artifact = comparison["reference"], comparison["artifact"]
     current = state["references"].get(reference["id"])
@@ -435,7 +448,7 @@ class ProjectStore:
             if component_needs_review(state, component, parameters):
                 _capture_style_inputs(run, snapshot["style"])
                 component["equivalent_inputs_sha256"] = plan_inputs_sha256(state, component, parameters)
-                revision = self._write(root, state)["revision"]
+                revision = self._write(root, state, revision_only=True)["revision"]
             return revision
 
     def publish_run(self, project_root, expected_revision, component_id, run):
@@ -738,6 +751,8 @@ class ProjectStore:
     def save_layout(self, project_root, expected_revision, layout_id, name, width, height, background, nodes,
                     safe_area=None, checks=None, unity_adaptation=None):
         from .page_layouts import validate_definition, resolve_definition
+        from .unity import layout_usage_artifacts
+
         _identifier(layout_id, "layout_id")
         _text(name, "name")
         root = self._root(project_root)
@@ -754,9 +769,11 @@ class ProjectStore:
             if previous and "source" in previous:
                 page["source"] = previous["source"]
             state["layouts"][layout_id] = page
+            artifacts = layout_usage_artifacts(self, root, state,
+                                               {layout_id: previous["definition"] if previous else None})
             suggestions = self._repetitions.suggestions(root, state, layout_id)
-            result = self._layout_result(self._write(root, state), layout_id)
-            return {**result, "reuse_suggestions": suggestions}
+            result = self._write(root, state, artifacts, revision_only=True)
+            return {"project_root": str(root), **result, "layout": deepcopy(page), "reuse_suggestions": suggestions}
 
     def find_repetitions(self, project_root, layout_id=None, node_id=None, *, limit=20, offset=0):
         root = self._root(project_root)
@@ -785,9 +802,10 @@ class ProjectStore:
             require_current_page_sources(state, page, asset_source_issues(state))
             resolved = prepare_page(state, page["definition"], preview, annotate=annotate,
                                     annotation_device=annotation_device)
-            return self._build_layout_locked(root, state, page, resolved, preview)
+            context = self._build_layout_locked(root, state, page, resolved, preview)
+            return self._page_build_result(context, layout_id)
 
-    def _build_layout_locked(self, root, state, page, resolved, preview):
+    def _build_layout_locked(self, root, state, page, resolved, preview, *, revision_only=False):
         from .page_builds import build_page
 
         layout_id = page["id"]
@@ -795,10 +813,9 @@ class ProjectStore:
         def commit(record):
             record.update(created_at=datetime.now(timezone.utc).isoformat())
             state.setdefault("page_builds", {})[layout_id] = record
-            return self._write(root, state)
+            return self._write(root, state, revision_only=revision_only)
 
-        context = build_page(root, layout_id, page["sha256"], resolved, preview=preview, commit=commit)
-        return self._page_build_result(context, layout_id)
+        return build_page(root, layout_id, page["sha256"], resolved, preview=preview, commit=commit)
 
     def page_dependencies(self, project_root):
         from .page_dependencies import page_dependencies
@@ -842,7 +859,7 @@ class ProjectStore:
             for layout_id in layout_ids:
                 try:
                     result = self._build_layout_locked(root, state, state["layouts"][layout_id],
-                                                       prepared.pop(layout_id), preview)
+                                                       prepared.pop(layout_id), preview, revision_only=True)
                 except (ValueError, OSError, RuntimeError) as error:
                     raise ProjectError(f"重建页面 {layout_id} 失败；已完成 layout_ids：{completed}；"
                                        f"当前 revision：{revision}；{error}") from error
@@ -1255,21 +1272,15 @@ class ProjectStore:
 
     @staticmethod
     def _context(root, state, revision):
-        from .page_dependencies import asset_source_issues, component_needs_review
+        from .page_dependencies import asset_source_issues
         from .page_layouts import iter_page_preview_nodes
 
         data = deepcopy(state)
-        parameters = spec_sha256(data["style"]["parameters"])
-        guidance = _guidance_sha256(data["style"])
-
         previews = {}
-        for component_id, component in data["components"].items():
-            component["needs_review"] = component_needs_review(data, component, parameters)
-            previews[component_id] = _current_preview(component, component["needs_review"])
-            latest = component["latest_run"]
-            component["style_review"] = bool(latest and (
-                latest["guidance_sha256"] != guidance if "guidance_sha256" in latest
-                else latest["style_sha256"] != style_sha256(data["style"])))
+        for component_id, component, needs_review, style_review in _component_reviews(data):
+            component["needs_review"] = needs_review
+            component["style_review"] = style_review
+            previews[component_id] = _current_preview(component, needs_review)
             component["open_feedback_count"] = 0
         for comparison in data.get("comparisons", {}).values():
             comparison["is_current"] = _comparison_is_current(data, comparison, previews[comparison["component_id"]])
@@ -1307,10 +1318,11 @@ class ProjectStore:
 
     def _render_for_root(self, root, state):
         layout = ProjectLayout(root, state["paths"])
-        display = map_state_paths(state, layout.document_link)
+        linked = {key: state[key] for key in ("references", "components", "programs", "typography")}
+        display = map_state_paths(linked, layout.document_link)
         for program in display["programs"].values():
             program["source_path"] = layout.document_link(program["source_path"])
-        return self._render(display)
+        return self._render({**state, **display})
 
     def _render(self, state):
         from .typography import render_typography
@@ -1325,10 +1337,10 @@ class ProjectStore:
             lines.extend([f"- {key}：{self._link('原图', reference['source'])}"])
         lines.extend(["", "本文由当前项目状态生成；技术检查不表示用户美术确认。", ""])
         components = [f"# {state['name']}：当前组件与资产", "", "历史由 Git 管理。本文由工具生成。", ""]
-        for key, component in self._context(Path('.'), state, '')["data"]["components"].items():
+        for key, component, needs_review, style_review in _component_reviews(state):
             components.extend([f"## {component['name']}（{key}）", "",
-                "需要复查：" + ("是" if component["needs_review"] else "否") + "。用户美术确认按项目记录处理。" +
-                ("风格规则或参考有变化，可复查外观。" if component["style_review"] else ""), "",
+                "需要复查：" + ("是" if needs_review else "否") + "。用户美术确认按项目记录处理。" +
+                ("风格规则或参考有变化，可复查外观。" if style_review else ""), "",
                 "```json", _json(component["spec"]), "```", ""])
             if component["latest_run"]:
                 run = component["latest_run"]
@@ -1371,7 +1383,7 @@ class ProjectStore:
             if existing != identifier and existing.casefold() == identifier.casefold():
                 raise ProjectError(f"{field} {identifier} 与已有标识 {existing} 仅大小写不同")
 
-    def _write(self, root, state, artifacts=None, *, before_publish=None):
+    def _write(self, root, state, artifacts=None, *, before_publish=None, revision_only=False):
         layout = ProjectLayout(root, state["paths"])
         persistent = {key: value for key, value in state.items() if key != "unity_controls"}
         try:
@@ -1382,7 +1394,7 @@ class ProjectStore:
         stored["typography_sha256"] = spec_sha256(stored["typography"]) if stored["typography"] is not None else None
         documents = self._render_for_root(root, state)
         stored["document_hashes"] = {name: _sha(payload) for name, payload in documents.items()}
-        index = deepcopy(stored)
+        index = stored.copy()
         files = dict(artifacts or {})
         if stored["typography"] is not None:
             path = layout.persistent("typography.json")
@@ -1404,11 +1416,15 @@ class ProjectStore:
         for name, payload in documents.items():
             files[layout.documents[name]] = payload
         files[layout.project_file] = (_json(index) + "\n").encode("utf-8")
-        resolved = map_state_paths(stored, layout.resolve)
-        resolved["unity_controls"] = state.get("unity_controls", {})
-        context = self._context(root, resolved, spec_sha256(stored))
+        revision = spec_sha256(stored)
+        if revision_only:
+            result = {"revision": revision}
+        else:
+            resolved = map_state_paths(stored, layout.resolve)
+            resolved["unity_controls"] = state.get("unity_controls", {})
+            result = self._context(root, resolved, revision)
         self._publish_batch(layout, files, before_publish=before_publish)
-        return context
+        return result
 
     @staticmethod
     def _collections():

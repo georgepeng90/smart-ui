@@ -15,6 +15,30 @@ REGISTRY = "unity/registry.json"
 DOCUMENT = "docs/unity-controls.md"
 
 
+def catalog_revision(registry):
+    """页面使用位置由布局派生，不改变控件、预制体和接入计划的版本。"""
+    return spec_sha256({key: registry[key] for key in ("schema_version", "controls", "handoffs")})
+
+
+def layout_usage_artifacts(projects, root, source, previous):
+    """只在已保存页面的控件引用发生变化时，随页面一起更新控件目录。"""
+    from .page_layouts import iter_layout_nodes
+
+    def references(definition):
+        if definition is None:
+            return []
+        return [(node["control_id"], node["id"]) for node in iter_layout_nodes(definition["nodes"])
+                if node["kind"] == "control"]
+
+    if all(references(old) == references(source["layouts"][key]["definition"]) for key, old in previous.items()):
+        return {}
+    layout = ProjectLayout(root)
+    if not layout.persistent(REGISTRY).exists():
+        return {}
+    unity = UnityStore(projects)
+    return unity._registry_artifacts(layout, source, unity._read_registry(layout))
+
+
 def _fields(value, expected, label):
     if not isinstance(value, dict) or set(value) != set(expected):
         raise ProjectError(f"{label} 必须恰好包含 {', '.join(sorted(expected))}")
@@ -76,12 +100,16 @@ class UnityStore:
     def _read(self, root):
         source, source_revision = self.projects._read(root)
         layout = ProjectLayout(root)
-        path = layout.persistent(REGISTRY)
-        if not path.exists():
+        if not layout.persistent(REGISTRY).exists():
             return source, source_revision, {"schema_version": 1, "controls": {}, "handoffs": {},
                                             "document_sha256": None}, None
+        registry = self._read_registry(layout)
+        self._effective(registry, source)
+        return source, source_revision, registry, catalog_revision(registry)
+
+    def _read_registry(self, layout):
         try:
-            registry = json.loads(path.read_bytes())
+            registry = json.loads(layout.persistent(REGISTRY).read_bytes())
             _fields(registry, {"schema_version", "controls", "handoffs", "document_sha256"}, REGISTRY)
             if type(registry["schema_version"]) is not int or registry["schema_version"] != 1:
                 raise ProjectError(f"{REGISTRY} 只接受 schema_version=1")
@@ -123,8 +151,7 @@ class UnityStore:
                     _fields(signature, {"direct_sha256", "dependency_sha256"}, f"接入计划 {key}/{page_id} 签名")
                     for field, value in signature.items():
                         _digest(value, f"接入计划 {key}/{page_id}/{field}")
-            self._effective(registry, source)
-            return source, source_revision, registry, spec_sha256(registry)
+            return registry
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ProjectError(f"无法读取 Unity 登记 {REGISTRY}：{error}") from error
 
@@ -341,14 +368,19 @@ class UnityStore:
         if expected != current or (expected is not None and not isinstance(expected, str)):
             raise ProjectError("Unity 登记 revision 冲突，请重新读取控件目录；未启用时使用 null")
 
-    def _registry_artifacts(self, layout, source, registry):
-        """生成相互对应的控件登记和说明文档，交给调用方统一发布。"""
+    @staticmethod
+    def _check_registry_destination(layout):
         registry_path = layout.persistent(REGISTRY)
         document_path = layout.persistent(DOCUMENT)
         if not registry_path.exists() and document_path.exists():
             raise ProjectError(f"Unity 目录文档未登记，不能覆盖：{DOCUMENT}")
+        return registry_path, document_path
+
+    def _registry_artifacts(self, layout, source, registry):
+        """生成相互对应的控件登记和说明文档，交给调用方统一发布。"""
+        registry_path, document_path = self._check_registry_destination(layout)
         effective = self._effective(registry, source)
-        document = self._render(registry, effective).encode("utf-8")
+        document = self._render(source, registry, effective).encode("utf-8")
         registry["document_sha256"] = _sha(document)
         payload = (_json(registry) + "\n").encode("utf-8")
         return {document_path: document, registry_path: payload}
@@ -357,15 +389,19 @@ class UnityStore:
         layout = ProjectLayout(root)
         files = dict(artifacts or {})
         files.update(self._registry_artifacts(layout, source, registry))
-        revision = spec_sha256(registry)
+        revision = catalog_revision(registry)
         result = (self._context(root, source, source_revision, registry, revision) if include_catalog
                   else {"project_root": str(root), "revision": revision, "source_revision": source_revision})
         self.projects._publish_batch(layout, files)
         return result
 
     @staticmethod
-    def _render(registry, effective):
-        lines = ["# Unity 基础控件目录与使用说明", "", "本文由当前控件登记生成，通过项目工具维护。历史由 Git 保存。", "",
+    def _render(source, registry, effective):
+        from .control_library import control_uses
+
+        usage = control_uses(source, registry, registry["controls"])
+        lines = ["# Unity 基础控件目录与使用说明", "", "本文根据控件登记、接入计划和正式页面布局生成。历史由 Git 保存。", "",
+                 "使用位置列出直接引用。页面引用嵌套控件时，可沿控件关系查到内部依赖。页面引用和接入计划均不表示预制体已生成。", "",
                  "预制体文件核对只覆盖文本对象标识、GUID、嵌套来源和摘要；Unity 导入、组件类型及运行效果尚未验证。", "",
                  "创建版式时选择已登记控件并保留预制体嵌套。必填参数始终传入，省略的可选参数继承控件默认值。", ""]
         for key in sorted(registry["controls"]):
@@ -392,17 +428,18 @@ class UnityStore:
                 lines += [f"### {label}", "", "```json", _json(value), "```", ""]
             lines += ["### 制作来源", "", "```json", _json({field: definition[field] for field in
                        ("source_component_ids", "asset_ids", "text_style_ids", "preview_asset_id")}), "```", ""]
-            uses = []
-            for other, item in sorted(registry["controls"].items()):
-                if key == item["definition"]["base_control_id"] or key in item["definition"]["dependencies"]:
-                    uses.append(f"控件 `{other}`")
-            for handoff_id, handoff in sorted(registry["handoffs"].items()):
-                for page in handoff["request"]["pages"]:
-                    for node in page["instances"]:
-                        if node["control_id"] == key:
-                            uses.append(f"接入计划 `{handoff_id}` 的页面 `{page['id']}` / 实例 `{node['id']}`")
-            lines += ["### 使用位置", "", *(f"- {item}" for item in uses)] if uses else ["### 使用位置", "", "尚无已登记使用位置。"]
-            lines += ["", "使用位置来自控件依赖和交付计划，不表示对应 Unity 页面已生成。", ""]
+            lines += ["### 使用位置", ""]
+            if not usage[key]:
+                lines.append("尚无已登记使用位置。")
+            for use in usage[key]:
+                if use["kind"] == "control":
+                    parent = use["control_id"]
+                    relation = "继承" if effective[parent]["base_control_id"] == key else "嵌套"
+                    lines.append(f"- 控件 `{parent}` {relation}此控件")
+                else:
+                    prefix = f"接入计划 `{use['handoff_id']}` 的页面" if use["kind"] == "handoff" else "正式页面"
+                    lines.append(f"- {prefix} `{use['page_id']}` / 实例 `{use['instance_id']}`")
+            lines.append("")
         return "\n".join(lines) + "\n"
 
     def _sources(self, root, source, assets, styles, components):

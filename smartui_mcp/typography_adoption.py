@@ -217,7 +217,7 @@ def adopt_typography(project_root, typography, layout_styles, *, apply=False, ex
         with store._lock(root):
             state, artifacts, result = _prepare(store, layout, typography, layout_styles,
                                                 expected_revision=expected_revision)
-            saved = store._write(root, state, artifacts)
+            saved = store._write(root, state, artifacts, revision_only=True)
             _, reopened_revision = store._read(root)
             store._revision(root, saved["revision"], reopened_revision)
             return result | {"applied": True, "current_revision": reopened_revision}

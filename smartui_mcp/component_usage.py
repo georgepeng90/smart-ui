@@ -81,17 +81,28 @@ def resolve_usage(state, component_id, group_box):
     }
 
 
-def check_component_states(state, component_id, asset_issues):
-    """区分已登记且来源有效、来源过期、以及未登记的状态。"""
-    usage = get_usage(state, component_id)
-    required = usage["required_states"] if usage is not None else []
-    registered, available = set(), set()
+def check_component_states(state, usages, asset_issues=None):
+    """按本次分组使用的组件收集状态，只核对这些组件导出的图像。"""
+    from .page_dependencies import asset_source_issues
+
+    exports = {key: {} for key in usages}
     for asset_id, image in state["images"].items():
         provenance = image["provenance"]
-        if provenance["kind"] == "component_export" and provenance["source"]["component_id"] == component_id:
-            registered.add(image["state"])
-            if asset_id not in asset_issues:
-                available.add(image["state"])
-    return {"required": required, "missing": [item for item in required if item not in registered],
+        if provenance["kind"] == "component_export":
+            component_id = provenance["source"]["component_id"]
+            if component_id in exports:
+                exports[component_id][asset_id] = image["state"]
+    if asset_issues is None:
+        selected = {key for images in exports.values() for key in images}
+        asset_issues = asset_source_issues(state, asset_ids=selected) if selected else {}
+    result = {}
+    for component_id, images in exports.items():
+        required = usages[component_id]["required_states"]
+        registered = set(images.values())
+        available = {value for key, value in images.items() if key not in asset_issues}
+        result[component_id] = {
+            "required": required, "missing": [item for item in required if item not in registered],
             "stale": [item for item in required if item in registered and item not in available],
-            "available": sorted(available)}
+            "available": sorted(available),
+        }
+    return result

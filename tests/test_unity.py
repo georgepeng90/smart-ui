@@ -203,6 +203,22 @@ def test_prefab_registration_reports_file_guid_and_object_errors(project, fault,
     assert persistent_files(root) == before
 
 
+def test_document_distinguishes_variants_nested_controls_and_handoff_uses(project, registered_button):
+    root, _, store = project
+    variant = button_definition() | {"name": "按钮变体", "base_control_id": "button", "slots": {}, "parameters": {}}
+    result = store.define_control(str(root), registered_button["revision"], "variant", variant)
+    wrapper = button_definition() | {"name": "按钮组合", "dependencies": ["button"]}
+    result = store.define_control(str(root), result["revision"], "wrapper", wrapper)
+    store.prepare_handoff(str(root), result["revision"], "menu", handoff_request())
+    document = ProjectLayout(root).persistent(DOCUMENT).read_text(encoding="utf-8")
+    section = document.split("## 主按钮（button）")[1].split("\n## ")[0]
+    assert "- 控件 `variant` 继承此控件" in section
+    assert "- 控件 `wrapper` 嵌套此控件" in section
+    for key in ("home", "shop"):
+        assert f"- 接入计划 `menu` 的页面 `{key}` / 实例 `primary`" in section
+    assert "- 正式页面" not in document
+
+
 def test_shared_nested_prefab_change_updates_dependencies_only(project, registered_button):
     root, _, store = project
     definition = button_definition() | {"name": "按钮组合", "dependencies": ["button"]}

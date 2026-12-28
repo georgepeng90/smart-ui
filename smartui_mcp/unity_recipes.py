@@ -41,7 +41,13 @@ def recipe_resource_ids(nodes, overrides, button, controls):
             styles.add(node["text_style_id"])
         elif node["kind"] == "control":
             parameters = controls[node["control_id"]]["parameters"]
-            assets.update(value for key, value in node["parameters"].items() if parameters[key]["value_type"] == "asset_id")
+            for key, value in node["parameters"].items():
+                try:
+                    parameter = parameters[key]
+                except KeyError as error:
+                    raise ProjectError(f"节点 {node['id']} 的控件 {node['control_id']} 未公开参数 {key}") from error
+                if parameter["value_type"] == "asset_id":
+                    assets.add(value)
     for item in overrides:
         if item["property"] == "asset_id":
             assets.add(item["value"])

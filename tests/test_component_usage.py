@@ -85,7 +85,7 @@ def test_group_requires_existing_component_with_usage(project):
             resolve_usage(project, component_id, [0, 0, 20, 20])
 
 
-def test_state_check_tracks_only_current_exports_from_this_component(project):
+def test_state_check_tracks_only_current_exports_from_used_components(project, usage, monkeypatch):
     def export(state, component_id):
         return {"state": state, "provenance": {"kind": "component_export", "source": {"component_id": component_id}}}
 
@@ -96,16 +96,23 @@ def test_state_check_tracks_only_current_exports_from_this_component(project):
         "panel-press": export("pressed", "panel"),
         "independent": {"state": "disabled", "provenance": {"kind": "generated"}},
     })
-    assert check_component_states(project, "button", {"button-decoration": {}}) == {
+    def issues(state, *, asset_ids):
+        assert asset_ids == {"button-main", "button-decoration"}
+        return {"button-decoration": {}}
+
+    monkeypatch.setattr("smartui_mcp.page_dependencies.asset_source_issues", issues)
+    assert check_component_states(project, {"button": usage})["button"] == {
         "required": ["pressed", "normal", "disabled"], "missing": ["pressed", "disabled"], "stale": [],
         "available": ["normal"],
     }
-    assert check_component_states(project, "panel", {}) == {
-        "required": [], "missing": [], "stale": [], "available": ["pressed"]}
-
     images["button-main"] = export("pressed", "button")
     images["button-decoration"] = export("disabled", "button")
-    assert check_component_states(project, "button", {"button-main": {}}) == {
+    states = check_component_states(project, {"button": usage, "panel": usage}, {"button-main": {}})
+    assert states["button"] == {
         "required": ["pressed", "normal", "disabled"], "missing": ["normal"], "stale": ["pressed"],
         "available": ["disabled"],
+    }
+    assert states["panel"] == {
+        "required": ["pressed", "normal", "disabled"], "missing": ["normal", "disabled"],
+        "stale": [], "available": ["pressed"],
     }

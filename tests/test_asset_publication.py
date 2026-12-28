@@ -16,7 +16,7 @@ from test_review_workflow import project, record_sample_run
 def _assert_rollback(store, root, monkeypatch, publish):
     before = persistent_files(Path(root))
 
-    def fail_write(*args):
+    def fail_write(*args, **kwargs):
         assert persistent_files(Path(root)) != before
         raise ProjectError("模拟项目记录写入失败")
 

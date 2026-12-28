@@ -16,6 +16,7 @@ from .page_layouts import (image_geometry, iter_layout_nodes, iter_page_preview_
 from .production_design import require_preserved_design_bases
 from .projects import ProjectError, _identifier, _sha, _text, spec_sha256
 from .references import _temporary_directory
+from .unity import layout_usage_artifacts
 from .unity_builds import read_construction
 
 
@@ -275,8 +276,10 @@ def import_design(store, project_root, expected_revision, layouts, images=None, 
         if operation == "apply" and any(item["status"] != "unchanged"
                                         for group in (layout_results, image_results) for item in group.values()):
             artifacts = _artifacts(state, sources)
+            previous = replaced | {key: None for key, item in layout_results.items() if item["status"] == "create"}
+            artifacts.update(layout_usage_artifacts(store, root, state, previous))
             revision = store._write(
-                root, state, artifacts=artifacts,
+                root, state, artifacts=artifacts, revision_only=True,
                 before_publish=lambda: _check_destinations(project, additions, existing))["revision"]
         return {"operation": operation, "revision": revision, "plan_sha256": plan_sha256,
                 "layouts": layout_results, "images": image_results,

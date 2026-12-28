@@ -91,15 +91,20 @@ def _preview_source_issues(state, nodes, asset_issues):
 
 def matches_component_usage(state, record, asset_issues):
     """比较分组采用的规格和构建时记录的正式导出状态。"""
-    for usage in record.get("component_usage", {}).values():
-        component_id = usage["component_id"]
-        component = state["components"].get(component_id)
+    groups = record.get("component_usage")
+    if not groups:
+        return True
+    usages, digests = {}, {}
+    for key in {item["component_id"] for item in groups.values()}:
+        component = state["components"].get(key)
         if component is None or "usage" not in component["spec"]:
             return False
-        if (spec_sha256(component["spec"]["usage"]) != usage["usage_sha256"] or
-                check_component_states(state, component_id, asset_issues) != usage["states"]):
-            return False
-    return True
+        usages[key] = component["spec"]["usage"]
+        digests[key] = spec_sha256(usages[key])
+    if any(digests[item["component_id"]] != item["usage_sha256"] for item in groups.values()):
+        return False
+    states = check_component_states(state, usages, asset_issues)
+    return all(states[item["component_id"]] == item["states"] for item in groups.values())
 
 
 def matches_unity_controls(state, record):

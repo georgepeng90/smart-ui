@@ -2,7 +2,7 @@
 
 第二阶段以“一个基础控件、一个变体、两个页面”验证预制体复用：共用外观在基础预制体上修改，页面保留独立文案和引用，两个页面预制体文件不因继承变化而重写。
 
-当前实现基线为 SmartUI PhotoCraft v0.25.0，接口见 [Unity 接入工具](unity-tools.md)。已提供控件制作定义、浏览器控件节点、Unity CLI 调度和通用 Editor 构建脚本。本文说明实现边界及尚待实际工程执行的验收。通用切片控件已在 Unity Editor 核对 Sprite 导入、Prefab 保存和基础分辨率下的显示。业务工程的对象引用、继承和运行效果需在相应场景验收。
+当前实现基线为 SmartUI PhotoCraft v0.26.0，接口见 [Unity 接入工具](unity-tools.md)。已提供控件制作定义、浏览器控件节点、Unity CLI 调度和通用 Editor 构建脚本。本文说明实现边界及尚待实际工程执行的验收。通用切片控件已在 Unity Editor 核对 Sprite 导入、Prefab 保存和基础分辨率下的显示。业务工程的对象引用、继承和运行效果需在相应场景验收。
 
 ## 1 本阶段的范围
 
@@ -146,7 +146,7 @@ Unity 覆写 Prefab 时会尝试按名称维持引用，同名对象及同一对
 | `smart-ui/unity/construction.json` | 项目工具维护制作定义、TMP 字体和材质映射，以及当前页面业务键 |
 | `smart-ui/unity/operations/<request_id>/` | 固定输入请求、执行状态和实际结果；超时后核对同一次操作 |
 | `smart-ui/unity/import-state/` | Editor 写入每个目标的当前成功基线、对象映射和必要的未完成写入状态 |
-| `smart-ui/docs/unity-controls.md` | 项目工具生成当前使用说明和产物状态 |
+| `smart-ui/docs/unity-controls.md` | 项目工具生成使用说明，标明控件继承、嵌套关系、正式页面实例、接入计划及产物登记状态 |
 | `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/`、`Assets/SmartUI/Sprites/` | 默认生成的基础 Prefab、Variant、页面 Prefab 和构建 Sprite；已有资源保持登记的原路径 |
 | 调用者指定的 `Assets` 子目录 | 交付给 Unity 使用的图元 PNG。正式导出与固定的 `Assets/SmartUI/Sprites/<asset_id>.png` 路径一致时，二者共用一个文件 |
 | `.smartui/` | 可再生成的缓存、详细诊断和锁；清理后不得丢失判断已落盘资源所需的状态 |

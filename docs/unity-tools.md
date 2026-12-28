@@ -22,11 +22,15 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_execute_unity_build` | 传入 `request_id`，通过目标 Editor 执行该请求并核对结果 |
 | `project_reconcile_unity_build` | 传入同一个 `request_id`，只核对已有执行结果和资源 |
 
-公开目录的版本来自 `project_unity_context`，对应 `smart-ui/unity/registry.json`。构建配置、制作定义与业务绑定共用 `project_unity_build_context` 的 `revision`，对应 `smart-ui/unity/construction.json`。两种记录首次写入时分别使用 `expected_revision: null`，之后使用各自的最新版本。请求记录制作资料、控件目录和构建资料的版本，用于判断执行和登记前是否需要复核所选内容。
+公开目录的版本来自 `project_unity_context`，由 `smart-ui/unity/registry.json` 中的登记格式、控件、预制体信息和接入计划决定。页面引用变化会更新文档摘要 `document_sha256`，该摘要不参与目录版本计算。构建配置、制作定义与业务绑定共用 `project_unity_build_context` 的 `revision`，对应 `smart-ui/unity/construction.json`。两种记录首次写入时分别使用 `expected_revision: null`，之后使用各自的最新版本。请求记录制作资料、控件目录和构建资料的版本，用于判断执行和登记前是否需要复核所选内容。
 
 已存在制作定义时，如果修改状态图或公开槽位会同时影响目录和制作输入，通过 `project_define_unity_recipe` 一次提交 `recipe` 与完整 `definition`，并分别提供构建资料和公开目录的 revision。工具核对最终组合及受影响页面的实例引用和参数后，一起保存目录、使用文档和制作定义。修改控件尺寸后，通过 `project_page_dependencies` 定位页面，再更新实例尺寸。保存和构建页面时仍会核对尺寸和所用文件。单独修改文案或节点属性时只传 `recipe`。
 
-目录登记和静态交付清单使用 schema 1。当前清单位于 `smart-ui/unity/handoffs/<handoff_id>.json`，同 ID 重新准备时保存当前结果。工具维护 `smart-ui/docs/unity-controls.md`，其中展示使用约定、预制体及使用位置。修改说明、接口或登记须通过工具。目录文档缺失或有手工修改时，仍可读取目录，后续目录写入会重新生成文档。重新准备同一 ID 的静态交付前，工具会检查该清单的文件、摘要和请求，拒绝覆盖异常清单。其他清单文件的缺失或改动不阻止当前操作。工程持久化资料随 Git 保存。
+目录登记和静态交付清单使用 schema 1。当前清单位于 `smart-ui/unity/handoffs/<handoff_id>.json`，同 ID 重新准备时保存当前结果。工具维护 `smart-ui/docs/unity-controls.md`。每个控件列出使用约定、预制体、基础控件、嵌套依赖以及直接使用位置。控件继承与嵌套、正式页面实例、静态接入计划实例分别标明。页面分组内的实例同样计入。查询间接依赖时，沿控件的嵌套和继承关系逐层查看。
+
+保存正式页面、批量导入或替换分组改变引用关系时，页面、目录文档和登记摘要在同一批次发布。读取或预演不会写入文档。需要重新生成文档时，从 `project_unity_context` 读取现有控件的 `definition` 和目录 `revision`，用 `project_define_unity_control` 原样保存该控件。使用原始定义可以保留继承关系。文档和登记应随相关页面一起纳入项目的 Git 提交。
+
+重新准备同一 ID 的静态交付前，工具会检查该清单的文件、摘要和请求，拒绝覆盖异常清单。其他清单文件的缺失或改动不阻止当前操作。工程持久化资料随 Git 保存。
 
 ## 检查交付条件和复验回执
 
@@ -251,7 +255,7 @@ Sprite 的源文件须为 PNG，宽高均不能超过 16384 像素。登记的 J
 
 变体和复合控件先登记其基础及直接嵌套控件的预制体。工具用这些预制体的 GUID 核对当前文本中 `PrefabInstance` 对象的 `m_SourcePrefab` 引用集合，并在登记中保存 `source_guids`。该字段由工具推导，无需传参。不支持旧式 `Prefab` 对象记录。核对范围限于对象记录，不验证完整 YAML 语法；实际 Unity 导入、对象的组件类型、嵌套和继承效果、业务行为及视觉结果需要单独验证。
 
-上下文用 `file_status` 区分 `not_registered`、`invalid` 和 `file_checked`，并在 `issue` 中说明问题。文件字节或控件契约变化后，先核对变更，再使用当前 GUID 和槽位对象重新登记。使用位置来自登记中的直接引用和清单请求。
+上下文用 `file_status` 区分 `not_registered`、`invalid` 和 `file_checked`，并在 `issue` 中说明问题。文件字节或控件契约变化后，先核对变更，再使用当前 GUID 和槽位对象重新登记。使用位置与控件目录文档一致，包含直接引用此控件的其它控件、正式页面和接入计划。
 
 ## 准备页面接入清单
 

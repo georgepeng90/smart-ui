@@ -246,22 +246,18 @@ def _apply_component_padding(state, node, usages):
 
 
 def _resolve_component_usages(state, groups, usages):
-    from .page_dependencies import asset_source_issues
     from .projects import spec_sha256
 
-    asset_issues = asset_source_issues(state)
-    component_info = {
-        key: (spec_sha256(usage), check_component_states(state, key, asset_issues)) for key, usage in usages.items()
-    }
+    states = check_component_states(state, usages)
+    digests = {key: spec_sha256(usage) for key, usage in usages.items()}
     result = {}
     for group in groups:
         if "component_id" not in group:
             continue
         component_id = group["component_id"]
-        digest, states = component_info[component_id]
         result[group["id"]] = {
-            "component_id": component_id, "usage_sha256": digest,
-            **resolve_usage(state, component_id, group["box"]), "states": states,
+            "component_id": component_id, "usage_sha256": digests[component_id],
+            **resolve_usage(state, component_id, group["box"]), "states": states[component_id],
         }
     return result
 
