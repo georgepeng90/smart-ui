@@ -723,6 +723,18 @@ body.screenshot #overlay { display: none; }
 <script type="application/json" id="page-data">""" + payload + "</script>\n<script>" + _SCRIPT + "</script></body></html>\n"
 
 
+def measure_page(page, *, preview=None):
+    """用页面渲染器在内存中核对文字框、换行与溢出，不发布 HTML 或截图。"""
+    nodes = [dict(node, snapshot_key=f"font-{node['font_sha256']}.font") if node["kind"] == "text" else node
+             for node in page["nodes"]]
+    viewport = {"width": page["width"], "height": page["height"]}
+    with _tab(preview, "浏览器文字试排", viewport=viewport, device_scale_factor=1,
+              color_scheme="light", reduced_motion="reduce", locale="zh-CN") as (tab, version):
+        tab.set_content(_html(dict(page, nodes=nodes)), wait_until="load")
+        result = tab.evaluate("() => window.smartuiReady")
+        return {"engine": "chromium", "version": version, "warnings": result["warnings"], "nodes": result["nodes"]}
+
+
 def _capture(html_path, png_path, width, height, preview):
     viewport = {"width": width, "height": height}
     with _tab(preview, "浏览器页面渲染", viewport=viewport, device_scale_factor=1,

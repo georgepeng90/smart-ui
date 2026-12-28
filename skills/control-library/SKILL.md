@@ -1,0 +1,29 @@
+---
+name: control-library
+description: 从已有页面识别和提取通用控件，为新页面选择、试排、复用控件，或把重复分组改成参数化实例。适用于已有设计交稿、由 Agent 制作的页面和两者混合的项目。
+---
+
+# 建立和复用项目控件
+
+## 制作页面前
+
+用 `project_context(view="ui")` 看设计基准、风格和文字角色。按用途调用 `project_search_reusable`，有目标尺寸时一并提供宽高。图素负责外观，控件还定义内部排版及允许改变的内容。同一张底图可以用于不同用途，先比较用途、状态、尺寸和变化规则。
+
+同一项目的查询和写入共用项目锁，逐个调用。需要多个实例时，一次查目录，依次试排有代表性的不同文案。遇到另一个操作正在进行，待它完成后再读取，不要移除它的锁文件。
+
+- **找到合适控件**。用 `project_inspect_control` 传入本页文案、图像参数和尺寸。`preview_status="ready"` 表示静态试排通过，含文字时查看 `measurements` 里的实际字号和警告。把返回的 `instance` 放进正式布局，指定页面内唯一的实例 ID。在行、列或叠放分组里去掉示例的 `x` 和 `y`，由父级排列。必填参数和仅用于本页的值写入 `parameters`，跟随默认值的可选参数可以省略。
+- **目录里只有登记信息**。`recipe_status="missing"` 时，检查已有页面或可编辑来源。可以从有依据的节点补齐 `project_define_unity_recipe`，或选择其他可用控件。仅凭预览图和 Prefab 名称无法恢复内部结构。
+- **找不到合适的控件**。用 `project_find_repetitions` 查看相似的已有分组。公共图素不足时，可用 `image_scope="project"` 查阅本项目的其他图像，核对用途和来源。保持原有公开范围。
+
+## 从设计和首批页面建立控件
+
+先用[参考与风格](../reference-style/SKILL.md)归纳有依据的共用规则，保留实际文字角色、图素尺寸、切片和状态。只有截图时先确认能识别的结构与缺失资料。已有可编辑页面时，直接从实际分组开始。制作首个界面时为确认会重复的单元建立有语义的分组，使用独立文字和图像节点，保留内部锚点与外部排列。
+
+保存后检查 `reuse_suggestions`。用 `project_find_repetitions(layout_id=..., node_id=...)` 对照相关位置。相同结构、翻译样例或不同图标都只能提供线索。以实际用途和后续是否应同步变化决定复用范围。只有外观共用时复用图素或文字角色即可。
+
+1. 已有合适控件时，优先使用它。否则选一个有代表性的分组，调用 [`project_extract_control`](../../docs/project-tools.md#从页面分组提取和替换控件)。按用途给控件和参数命名，例如 `{"caption":"buy-title.text","icon":"buy-icon.asset_id"}`。只公开确实需要变化的属性，保留其余默认值。
+2. 从 `project_search_reusable` 或 `project_inspect_control` 取 `source_revision`、`registry_revision`、`construction_revision`，分别传给 `expected_revision`、`expected_registry_revision`、`expected_construction_revision`。默认预演。核对内部路径、实例值和影响范围后，在任务授权内传 `operation="apply"`。保留原稿时用 `replace_source=false`。保存后用结果中的 `revision` 作为新的 `expected_revision`，另两个版本沿用同名字段。
+3. 现有页面需要一起调整时，用上次保存返回的三个版本和 `project_replace_with_control` 处理选中的分组，去掉已经替换的代表分组。未获授权的其他页面保持原样。无法无损替换时按报错核对差异，保留确有独立用途的分组。
+4. 回到[页面组合](../page-composition/SKILL.md)，用 `project_page_dependencies` 找到受影响的页面并重建。比较清晰度、位置、留白及长译文和换图场景。调整公共控件前先看使用位置，单页变化优先改实例参数。
+
+控件可以先用于页面预览。需要交付预制体时，再按 [Unity 接入](../unity-integration/SKILL.md) 核对槽位、资源、预制体引用和实际工程中的显示。

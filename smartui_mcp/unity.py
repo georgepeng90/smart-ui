@@ -218,25 +218,22 @@ class UnityStore:
             check(key)
         return issues
 
-    def _context(self, root, source, source_revision, registry, revision):
-        from .page_layouts import iter_layout_nodes
-        effective = self._effective(registry, source)
-        issues = self._prefab_issues(root, registry, effective, registry["controls"])
+    def _control_entries(self, root, source, registry, effective, selected):
+        from .control_library import control_uses
+
+        issues = self._prefab_issues(root, registry, effective, selected)
+        uses = control_uses(source, registry, selected)
         controls = {}
-        for key, record in registry["controls"].items():
-            uses = [{"kind": "control", "control_id": other}
-                    for other, item in sorted(registry["controls"].items())
-                    if key in item["definition"]["dependencies"] or item["definition"]["base_control_id"] == key]
-            uses += [{"kind": "handoff", "handoff_id": handoff_id, "page_id": page["id"], "instance_id": node["id"]}
-                     for handoff_id, handoff in sorted(registry["handoffs"].items())
-                     for page in handoff["request"]["pages"] for node in page["instances"] if node["control_id"] == key]
-            uses += [{"kind": "layout", "page_id": page_id, "instance_id": node["id"]}
-                     for page_id, page in sorted(source["layouts"].items())
-                     for node in iter_layout_nodes(page["definition"]["nodes"])
-                     if node["kind"] == "control" and node["control_id"] == key]
-            controls[key] = deepcopy(record) | {"effective_definition": effective[key], "uses": uses,
+        for key in selected:
+            record = registry["controls"][key]
+            controls[key] = deepcopy(record) | {"effective_definition": effective[key], "uses": uses[key],
                 "file_status": "not_registered" if record["prefab"] is None else "invalid" if key in issues else "file_checked",
                 "issue": issues.get(key), "unity_validation": "not_performed"}
+        return controls
+
+    def _context(self, root, source, source_revision, registry, revision):
+        effective = self._effective(registry, source)
+        controls = self._control_entries(root, source, registry, effective, registry["controls"])
         return {"project_root": str(root), "revision": revision, "source_revision": source_revision,
                 "schema_version": 1, "configured": revision is not None, "controls": controls,
                 "handoffs": deepcopy(registry["handoffs"]),
@@ -248,41 +245,45 @@ class UnityStore:
             source, source_revision, registry, revision = self._read(root)
             return self._context(root, source, source_revision, registry, revision)
 
-    def search_reusable(self, project_root, query):
-        from .image_assets import verify_image_record
-        from .page_dependencies import page_dependencies
-        from .page_layouts import image_geometry
+    def _read_library(self, root):
+        from .unity_builds import read_construction
+
+        source, source_revision, registry, revision = self._read(root)
+        construction, construction_revision = read_construction(root)
+        versions = {"source_revision": source_revision, "registry_revision": revision,
+                    "construction_revision": construction_revision}
+        return source, registry, self._effective(registry, source), construction["recipes"], versions
+
+    def search_reusable(self, project_root, query, *, image_scope="public", width=None, height=None):
+        from .control_library import matches_control, requested_size, search_library
 
         root = self.projects._root(project_root)
+        size = requested_size(width, height)
+        if image_scope not in ("public", "project"):
+            raise ProjectError("image_scope 只接受 public 或 project")
+        if not isinstance(query, str):
+            raise ProjectError("query 必须是字符串")
         query = query.strip().casefold()
         with self.projects._lock(root):
-            source, source_revision, registry, revision = self._read(root)
-            controls = self._context(root, source, source_revision, registry, revision)["controls"]
-            dependencies = page_dependencies(self.projects._context(root, source, source_revision))
-            images = {}
-            for key in source.get("public_image_ids", ()):
-                image = source["images"][key]
-                provenance = image["provenance"]
-                purpose = image.get("purpose") or provenance.get("description", "")
-                if query not in f"{key} {image['name']} {purpose}".casefold():
-                    continue
-                file_issue = None
-                try:
-                    verify_image_record(image)
-                except (OSError, ValueError) as error:
-                    file_issue = str(error)
-                images[key] = {"name": image["name"], "purpose": purpose, "preview_path": image["path"],
-                               "width": image["width"], "height": image["height"], "geometry": image_geometry(image),
-                               "provenance": provenance, "file_issue": file_issue, **dependencies["assets"][key]}
-            matches = {}
-            for key, entry in controls.items():
-                definition = entry["effective_definition"]
-                if query not in " ".join((key, definition["name"], definition["description"],
-                                          definition["control_type"])).casefold():
-                    continue
-                preview = source["images"].get(definition["preview_asset_id"])
-                matches[key] = {**entry, "preview_path": preview["path"] if preview else None}
-        return {"source_revision": source_revision, "registry_revision": revision, "images": images, "controls": matches}
+            source, registry, effective, recipes, versions = self._read_library(root)
+            selected = [key for key in registry["controls"] if matches_control(query, key, effective[key])]
+            entries = self._control_entries(root, source, registry, effective, selected)
+            return versions | search_library(source, entries, recipes, query, image_scope, size)
+
+    def inspect_control(self, project_root, control_id, *, parameters=None, width=None, height=None):
+        from .control_library import inspect_instance, requested_size
+
+        root = self.projects._root(project_root)
+        _identifier(control_id, "control_id")
+        size = requested_size(width, height)
+        if parameters is not None and not isinstance(parameters, dict):
+            raise ProjectError("parameters 必须是按公开参数 ID 组织的对象")
+        with self.projects._lock(root):
+            source, registry, effective, recipes, versions = self._read_library(root)
+            if control_id not in effective:
+                raise ProjectError(f"控件不存在：{control_id}")
+            entry = self._control_entries(root, source, registry, effective, [control_id])[control_id]
+            return versions | inspect_instance(source, control_id, entry, recipes.get(control_id), parameters or {}, size)
 
     def define_control(self, project_root, expected_revision, control_id, definition):
         root = self.projects._root(project_root)

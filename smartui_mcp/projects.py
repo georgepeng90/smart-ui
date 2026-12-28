@@ -103,6 +103,11 @@ def _validate_ui_settings(settings):
 
 
 class ProjectStore:
+    def __init__(self):
+        from .control_repetitions import RepetitionIndex
+
+        self._repetitions = RepetitionIndex()
+
     def create(self, project_root: str, project_id: str, name: str) -> dict:
         root = self._root(project_root)
         _identifier(project_id, "project_id")
@@ -135,6 +140,35 @@ class ProjectStore:
         with self._lock(root):
             state, revision = self._read(root)
             return self._context(root, state, revision)
+
+    def ui_context(self, project_root, query="", *, limit=20, offset=0):
+        """读取页面制作所需的规范和索引，不展开整库的预览、依赖和构建记录。"""
+        if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0:
+            raise ProjectError("limit 必须为 1 到 100 的整数，offset 必须为非负整数")
+        root = self._root(project_root)
+        with self._lock(root):
+            state, revision = self._read(root)
+        query = query.strip().casefold()
+        totals = {}
+
+        def select(kind, entries, fields):
+            keys = [key for key, entry in entries.items()
+                    if not query or query in " ".join((key, entry["name"], entry.get("usage", ""))).casefold()]
+            totals[kind] = len(keys)
+            return {key: fields(entries[key]) for key in sorted(keys)[offset:offset + limit]}
+
+        pages = select("layouts", state["layouts"], lambda entry: {
+            "name": entry["name"], "width": entry["definition"]["width"], "height": entry["definition"]["height"]})
+        components = select("components", state["components"], lambda entry: {
+            "name": entry["name"], "usage": entry["spec"].get("usage")})
+        typography = state["typography"]
+        styles = select("text_styles", typography["styles"] if typography else {}, lambda entry: {
+            "name": entry["name"], "usage": entry["usage"], "font_size": typography["size_scale"][entry["size_id"]],
+            "line_height": entry["line_height"], "fill": entry["fill"]})
+        return {"project_root": str(root), "data_root": ProjectLayout.data_root, "revision": revision,
+                "project_id": state["project_id"], "name": state["name"], "ui_settings": state.get("ui_settings"),
+                "style": state["style"], "layouts": pages, "components": components, "text_styles": styles,
+                "matched": totals, "limit": limit, "offset": offset}
 
     def update_ui_settings(self, project_root: str, expected_revision: str, settings: dict) -> dict:
         _validate_ui_settings(settings)
@@ -713,7 +747,16 @@ class ProjectStore:
             resolve_definition(state, definition)
             digest = spec_sha256(definition)
             state.setdefault("layouts", {})[layout_id] = {"id": layout_id, "name": name, "definition": definition, "sha256": digest}
-            return self._layout_result(self._write(root, state), layout_id)
+            suggestions = self._repetitions.suggestions(root, state, layout_id)
+            result = self._layout_result(self._write(root, state), layout_id)
+            return {**result, "reuse_suggestions": suggestions}
+
+    def find_repetitions(self, project_root, layout_id=None, node_id=None, *, limit=20, offset=0):
+        root = self._root(project_root)
+        with self._lock(root):
+            state, revision = self._read(root)
+            result = self._repetitions.find(root, state, layout_id, node_id, limit, offset)
+            return {"project_root": str(root), "revision": revision, **result}
 
     def get_layout(self, project_root, layout_id):
         _identifier(layout_id, "layout_id")

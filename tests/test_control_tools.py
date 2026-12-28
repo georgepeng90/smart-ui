@@ -34,6 +34,7 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
     saved = save(store, context, [_group(label, "first", 2, "A"), _group(label, "next", 64, "A A")],
                  width=124, checks={"allow_overlap": [["first.art", "first.label"], ["next.label", "next.art"]]},
                  unity_adaptation={"first.art": anchor, "next.art": anchor, "next": {"pivot": [0, 1]}})
+    assert saved["reuse_suggestions"][0]["match"] == "text"
     original = store.build_layout(root, saved["revision"], "screen")
     other = save(store, original, [image_node()], layout_id="independent")
     built = store.build_layout(root, other["revision"], "independent")
@@ -44,6 +45,14 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
 
     async def workflow():
         async with project_session(process) as client:
+            overview = await call_tool(client, "project_context", project_root=root, view="ui", limit=1)
+            assert overview["revision"] == built["revision"] and overview["matched"]["layouts"] == 2
+            assert len(overview["layouts"]) == 1 and "page_builds" not in overview
+            assert overview["text_styles"]["button-label"]["font_size"] == 20
+            candidates = await call_tool(client, "project_find_repetitions", project_root=root,
+                                         layout_id="screen", node_id="first")
+            match = candidates["candidates"][0]
+            assert match["count"] == 2 and list(match["parameters"].values()) == ["first.label.text"]
             fields = {"project_root": root, "expected_revision": built["revision"],
                       "expected_registry_revision": None, "expected_construction_revision": None,
                       "layout_id": "screen", "node_id": "first", "control_id": "action",
@@ -55,10 +64,24 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
             assert created["recipe"] == plan["recipe"]
             assert created["definition"] == plan["definition"]
         async with project_session(process) as client:
-            fields = {"project_root": root, "expected_revision": created["revision"],
-                      "expected_registry_revision": created["registry_revision"],
-                      "expected_construction_revision": created["construction_revision"], "control_id": "action",
-                      "targets": [{"layout_id": "screen", "node_id": "next"}]}
+            library = await call_tool(client, "project_search_reusable", project_root=root, query="caption")
+            assert library["controls"]["action"]["recipe_status"] == "resolved"
+            check = await call_tool(client, "project_inspect_control", project_root=root, control_id="action",
+                                    parameters={"caption": "A A"}, width=56, height=34)
+            assert check["preview_status"] == "ready" and check["instance"]["parameters"] == {"caption": "A A"}
+            assert check["measurements"]["engine"] == "chromium"
+            too_long = await call_tool(client, "project_inspect_control", project_root=root, control_id="action",
+                                       parameters={"caption": "A" * 40})
+            assert too_long["preview_status"] == "blocked"
+            assert "instance/first.label" in too_long["blockers"][0]["message"]
+            assert check["file_status"] == "not_registered"
+            candidates = await call_tool(client, "project_find_repetitions", project_root=root,
+                                         layout_id="screen", node_id="next")
+            existing = candidates["candidates"][0]["existing_controls"][0]
+            assert existing == {"control_id": "action", "targets": [{"layout_id": "screen", "node_id": "next"}]}
+            fields = {"project_root": root, "expected_revision": check["source_revision"],
+                      "expected_registry_revision": check["registry_revision"],
+                      "expected_construction_revision": check["construction_revision"], **existing}
             plan = await call_tool(client, "project_replace_with_control", **fields)
             assert plan["replacements"][0]["instance"]["parameters"] == {"caption": "A A"}
             changed = await call_tool(client, "project_replace_with_control", **fields, operation="apply")
@@ -82,6 +105,31 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
             assert dependencies["pages"]["independent"]["stale_reasons"] == []
 
     asyncio.run(workflow())
+
+
+def test_ui_context_returns_project_rules_and_only_matching_index_entries(typography_project, label, monkeypatch):
+    store, context = typography_project
+    root = context["project_root"]
+    first = save(store, context, [label], layout_id="intro", name="说明")
+    second = save(store, first, [label], layout_id="menu", name="菜单")
+
+    def fail_on_full_context(*_):
+        pytest.fail("页面索引不应展开所有构建、对照和使用记录")
+
+    monkeypatch.setattr(store, "_context", fail_on_full_context)
+    overview = store.ui_context(root, limit=1, offset=1)
+    assert overview["revision"] == second["revision"]
+    assert overview["style"] == context["data"]["style"]
+    assert overview["ui_settings"] == context["data"]["ui_settings"]
+    assert overview["layouts"] == {"menu": {"name": "菜单", "width": 64, "height": 48}}
+    assert overview["matched"] == {"components": 1, "text_styles": 1, "layouts": 2}
+    assert not overview["text_styles"] and not overview["components"]
+    assert list(store.ui_context(root, " MENU ")["layouts"]) == ["menu"]
+    assert list(store.ui_context(root, "短按钮")["text_styles"]) == ["button-label"]
+    assert list(store.ui_context(root, "样片")["components"]) == ["sample"]
+    for values in ({"limit": 101}, {"limit": 0}, {"offset": -1}):
+        with pytest.raises(ProjectError, match="limit"):
+            store.ui_context(root, **values)
 
 
 @pytest.mark.parametrize("basis_type", ["component", "atlas", "export", "root"])

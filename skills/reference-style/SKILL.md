@@ -11,6 +11,8 @@ description: 分析项目视觉参考，为参考风格的新设计提炼规则�
 
 ## 看图与记录依据
 
+接手已有设计时，把观察到的规则和仍需确认的推断分开。对照首批界面中的文字角色、图素、内边距、状态和适配方式。用 [控件库](../control-library/SKILL.md) 把确定共用的组合提取为可复用控件，后续页面沿用同一规范和控件。没有可编辑节点时先按可见内容建立页面，再核对首次提取的结构。
+
 `project_root` 是业务工程根目录的绝对路径。所有项目均在根目录的 `smart-ui/` 保存参考、当前风格和制作资料，索引为 `smart-ui/project.json`；创建工具不接收资料目录参数，返回的 `data_root` 固定为 `smart-ui`。资料目录纳入 Git，本机 `.smartui/` 整体忽略。登记的参考原图保存在 `smart-ui/references/`，工程内引用使用相对路径。
 
 已有项目先 `project_context`，查看已有规则、组件规格和预览，避免重复建立矛盾规范。新项目先 `project_create`。用 `project_add_reference` 登记只读原图，用 `project_inspect_reference` 查看整图、关键区域和需要的色块。坐标相对完整参考，按预览测量时传 coordinate_size。

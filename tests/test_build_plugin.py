@@ -25,6 +25,9 @@ def test_distribution_includes_plugin_assets_and_unity_build_script(tmp_path):
         assert (distribution / icon).read_bytes() == (source / icon).read_bytes()
     for filename in ("ui-delivery-plan.md", "ui-delivery-checklists.md"):
         assert (distribution / "docs" / filename).is_file()
+    for skill in ("control-library", "page-composition", "reference-style", "unity-integration"):
+        entry = Path("skills") / skill / "SKILL.md"
+        assert (distribution / entry).read_bytes() == (source / entry).read_bytes()
     packaged = distribution / script_directory / "SmartUIBuild.cs"
     assert list(distribution.rglob("*.cs")) == [packaged]
     script = packaged.read_text(encoding="utf-8")

@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.20.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.21.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -8,7 +8,8 @@ SmartUI PhotoCraft v0.20.0 管理参考、风格规则、文字规范、Python �
 
 | 操作 | 工具 | 使用方式 |
 | --- | --- | --- |
-| 建立和读取项目 | `project_create`、`project_context` | 建立项目；读取当前状态、固定资料目录和 revision |
+| 建立和读取项目 | `project_create`、`project_context` | 建立项目。制作页面时用 `view="ui"` 查规范和索引，默认 `full` 读取完整制作资料 |
+| [选择控件与图素](#查询可复用的控件与图素) | `project_search_reusable`、`project_inspect_control`、`project_find_repetitions` | 按用途查已有资源，试排指定控件，从重复分组中寻找待提取的组合 |
 | 登记并查看参考 | `project_add_reference`、`project_inspect_reference` | 保存原图并按需预览、裁切及取样 |
 | 保存风格 | `project_update_style` | 保存说明、规则、项目共用参数和参考引用 |
 | 保存文字规范 | `project_update_typography` | 保存基准字号和完整角色样式，返回使用位置及页面构建状态 |
@@ -26,7 +27,9 @@ SmartUI PhotoCraft v0.20.0 管理参考、风格规则、文字规范、Python �
 | 检查不同显示场景 | `project_preview_layout_variants` | 用指定尺寸、内缩量和文案构建本机预览并汇总检查结果 |
 | 制作和查看静态组合 | `project_create_composition`、`project_get_composition` | 制作或查看当前等比图像与单行文字组合 |
 
-新项目先创建，再登记参考、保存风格和程序、定义组件。已有项目先读上下文。写入时传最新的 `expected_revision`，使用返回的 `revision` 继续写入。revision 根据当前结构化项目资料计算，包括分文件保存的记录。冲突时重新读取、核对差异后再决定如何修改。
+已有项目先读上下文。`project_context(project_root, view="ui", query="", limit=20, offset=0)` 返回基础设置、风格规则和布局、组件、文字角色三个索引。`query` 按 ID、名称或文字用途检索，忽略大小写。每类独立按 ID 排序并分页，`matched` 给出各类命中总数。`limit` 为 1 到 100，`offset` 为非负整数。按需用 `project_get_layout` 读取某页的完整定义。维护完整规范或查看制作记录时，使用默认的 `view="full"`，不传查询或分页参数。
+
+两种视图返回相同的项目 `revision`。写入时传最新的 `expected_revision`，使用返回的 `revision` 继续写入。revision 根据当前结构化项目资料计算，包括分文件保存的记录。冲突时重新读取、核对差异后再决定如何修改。
 
 Unity 控件目录、预制体登记及接入清单使用独立工具和独立的 `revision`。以 `project_unity_context` 返回的 `revision` 写入 Unity 登记，`source_revision` 表示读取的制作资料版本。完整参数和文件校验范围见 [Unity 接入工具](unity-tools.md)。
 
@@ -220,9 +223,25 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 `project_set_public_images(project_root, expected_revision, asset_ids)` 设置公开图素 ID 集合。
 图像文件、来源和伸缩几何沿用现有资产登记及导出清单。
-`project_search_reusable(project_root, query)` 按 ID、名称和用途检索公共图素与控件目录，
-空查询返回全部候选。结果包含预览路径、资产尺寸和几何、页面使用位置、图素来源过期原因及控件登记状态。
-选定候选后，页面按 `asset_id` 或 `control_id` 引用。
+
+`project_search_reusable(project_root, query="", image_scope="public", width=null, height=null)` 检索控件和公共图素。空查询返回所选范围的全部候选。`image_scope="project"` 包括未列为公共的已登记图像，`is_public` 表示当前公开范围。查询不会更改可见性。图像结果包含尺寸、几何、预览路径、使用位置和来源问题。
+
+控件结果包含用途、使用位置、公开参数、制作默认值、必填项和文件状态。`recipe_status="missing"` 表示只有目录记录，`resolved` 表示已有可展开的制作定义。宽高须同时提供，`size_match` 表示目标尺寸是否符合当前规则。没有目标尺寸或制作定义时该值为 `null`。搜索不进行试排。
+
+`project_inspect_control(project_root, control_id, parameters={}, width=null, height=null)` 查看一个控件的公开定义、制作定义、依赖和使用位置，用指定参数和尺寸做静态试排。含文字时在 Chromium 中核对文本框和溢出，`measurements` 返回实测节点与警告，不发布截图。`preview_status="ready"` 时可取 `instance` 并按父级布局设置本页的 ID 和位置。`blocked` 时先看 `blockers` 和 `missing_parameters`。实例示例里的必填参数仍需按页面需求明确填写。`file_status="file_checked"` 只表示已核对登记文件，浏览器截图、Unity Editor 回读和业务交互分别验收。
+
+`project_find_repetitions(project_root, layout_id=null, node_id=null, limit=20, offset=0)` 跨页查询重复分组。指定 `layout_id` 时只返回该页涉及的候选，仍展示其他页的匹配位置。`node_id` 必须和 `layout_id` 一起使用。每次可返回 1 到 100 组，`total` 表示总组数。
+
+| 候选字段 | 使用方式 |
+| --- | --- |
+| `match` | `exact` 表示内部结构及内容相同，`text` 表示文字不同，`asset` 表示图素不同且文字也可能不同。换图候选要额外核对语义 |
+| `representative`、`targets` | 代表分组和全部匹配位置。代表分组提取后已被替换时，后续替换须将它排除 |
+| `parameters`、`differences` | 建议公开的节点属性及各处相对代表分组的差异。按真实用途命名参数并审查是否应当共用 |
+| `existing_controls` | 已能匹配的控件和对应位置。先核对用途及绑定，再传给 `project_replace_with_control` 预演 |
+
+`project_save_layout` 只返回少量 `reuse_suggestions`。完整位置和参数通过上述查询取得。相同页面的多语言样例、同图不同用途的提示和操作按钮均可能出现在候选中。提取和替换需要按实际维护意图选择，不由搜索自动完成。
+
+## 页面预览和适配标注
 
 页面设计稿和整页预览默认交付干净稿、适配标注图和同版 `inputs.json`。
 `project_build_layout` 默认保存 `files.annotated` 并返回两张图，内部快速预览可传 `annotate=false`。
@@ -333,13 +352,13 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 
 已有页面里，一个价格条可能由底图和独立文字组成。若多处价格条承担同一种用途，可以用 `project_extract_control` 把其中一组定义为控件，让其他页面只传价格文案。提取和替换不需要 Unity 工程、Editor 或现成的 Prefab。
 
-两项工具默认 `operation="plan"`。预演会校验选择和实际布局，返回拟写入的实例及内部节点对应关系，保留当前版本。核对结果后，传同一组版本和 `operation="apply"` 保存。三个版本可以由同一次 `project_unity_build_context` 调用取得。
+两项工具默认 `operation="plan"`。预演会校验选择和实际布局，返回拟写入的实例及内部节点对应关系，保留当前版本。核对结果后，传同一组版本和 `operation="apply"` 保存。三个版本可以由同一次 `project_search_reusable` 或 `project_inspect_control` 调用取得。
 
 | 写入参数 | 取值 |
 | --- | --- |
 | `expected_revision` | `source_revision`，项目和正式页面的版本 |
 | `expected_registry_revision` | `registry_revision`，公开目录的版本，首次为 `null` |
-| `expected_construction_revision` | `revision`，制作定义和绑定的版本，首次为 `null` |
+| `expected_construction_revision` | `construction_revision`，制作定义和绑定的版本，首次为 `null` |
 
 `project_extract_control` 在上述参数和 `project_root` 之外接收以下内容。
 

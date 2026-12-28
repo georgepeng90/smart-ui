@@ -39,6 +39,8 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 ## 定义控件
 
+做页面前，可用 `project_search_reusable` 确认控件有无制作定义，再用 `project_inspect_control` 查看默认值、依赖和使用位置，并指定本页参数和尺寸试排。`preview_status` 反映静态试排，`file_status` 反映登记文件检查，Editor 的构建结果需通过实际请求核对。详见[查询可复用的控件与图素](project-tools.md#查询可复用的控件与图素)。
+
 如果页面已经有承担同一用途的分组，用 [`project_extract_control`](project-tools.md#从页面分组提取和替换控件) 从一组实际节点建立公开定义和制作定义，再用 `project_replace_with_control` 替换明确选中的同类分组。这个步骤可在选择 Unity 工程前完成。生成的基础控件只描述页面中已有的内容，需要事件、状态映射或项目绑定时再显式配置。
 
 下例以文字按钮说明各字段。来源数组暂为空，实际引用已有制作资料时填写对应 ID。为共用状态指定图像时，例如 `"states": {"pressed": {"background": "button.pressed"}}`，需要先公开 `kind: "image"` 的 `background` 槽位，并登记 `button.pressed` 图像。

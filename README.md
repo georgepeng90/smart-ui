@@ -1,6 +1,6 @@
 # SmartUI PhotoCraft 本地制作插件
 
-SmartUI PhotoCraft v0.20.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
+SmartUI PhotoCraft v0.21.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
 
 ## 安装
 
@@ -20,7 +20,9 @@ codex plugin add smartui-photocraft@smartui-local
 
 ## 使用
 
-使用 `reference-style` 分析参考；使用 `photocraft-drawing` 制作与修改基础组件；独立图标使用 `icon-assets`；已有资产排版、移动实例和改文案使用 `page-composition`。
+使用 `reference-style` 分析设计依据。用 [`control-library`](skills/control-library/SKILL.md) 识别已有页面里的重复分组、建立控件库和选择合适的控件。用 `page-composition` 组织页面、移动实例和改文案。基础组件的绘制与修改使用 `photocraft-drawing`，独立图标使用 `icon-assets`。
+
+接手已有工程时，先用 `project_context(view="ui")` 查规范和页面索引。`project_search_reusable` 按用途查控件和图素，`project_inspect_control` 用本页文案和尺寸试排。没有合适控件时，`project_find_repetitions` 可以从已有分组找候选，不会自动合并页面。设计师交付的界面和 Agent 制作的界面都能作为后续页面的依据。
 
 先调用 `project_context` 读取项目。制作组件前，通过 `project_update_ui_settings` 确定项目基础分辨率，再按布局节点、控件规格或明确的设计目标登记组件的 1× 主体尺寸和外扩。参考图用于观察和取样。按这份规格绘制、导出，再将正式 PNG 放入实际布局查看切片效果。写入使用对应工具最近返回的 `revision`。[组件的设计尺寸与制作区域](docs/project-tools.md#组件的设计尺寸与制作区域)
 

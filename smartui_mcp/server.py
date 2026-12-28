@@ -148,7 +148,8 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         instructions=(
             "通过 PhotoCraft 无窗口引擎制作可编辑 .pcraft，项目程序先严格预检，再执行、保存重开并核验。"
             "局部修改使用计划节点 key。失败保留候选文件与请求记录，不自动重放写操作。"
-            "页面复用正式资产和独立文字；技术检查不代表用户美术确认。"
+            "制作页面先用 project_search_reusable 查控件和图素。缺少合适控件时，可从已有分组提取。"
+            "正式页面使用控件实例、独立图文和布局，技术检查不代表用户美术确认。"
         ),
     )
 
@@ -196,8 +197,13 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         return _project_summary(await asyncio.to_thread(projects.create, project_root, project_id, name))
 
     @server.tool()
-    async def project_context(project_root: str) -> Any:
-        """读取结构化项目资料、参考、风格及组件摘要，返回后续写入必须提供的 revision。自动生成的 Markdown 不参与读取。"""
+    async def project_context(project_root: str, view: Literal["full", "ui"] = "full",
+                              query: StrictStr = "", limit: StrictInt = 20, offset: StrictInt = 0) -> Any:
+        """制作页面时用 view=ui 读取规范和分页的布局、文字角色及组件索引。默认 full 读取完整制作资料。"""
+        if view == "ui":
+            return await asyncio.to_thread(projects.ui_context, project_root, query, limit=limit, offset=offset)
+        if query or limit != 20 or offset:
+            raise ProjectError("仅 view=ui 支持查询和分页")
         return _project_summary(await asyncio.to_thread(projects.context, project_root))
 
     @server.tool()
@@ -213,9 +219,27 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
             projects.set_public_images, project_root, expected_revision, asset_ids))
 
     @server.tool()
-    async def project_search_reusable(project_root: str, query: str = "") -> Any:
-        """按 ID、名称或用途搜索公共图素及 Unity 控件，返回来源、使用位置和检查状态。"""
-        return await asyncio.to_thread(unity.search_reusable, project_root, query)
+    async def project_search_reusable(project_root: str, query: StrictStr = "",
+                                      image_scope: Literal["public", "project"] = "public",
+                                      width: StrictInt | None = None, height: StrictInt | None = None) -> Any:
+        """做页面前查控件、公开参数和图素。可同时传目标宽高。用 image_scope=project 查项目内全部已登记图素。"""
+        return await asyncio.to_thread(unity.search_reusable, project_root, query,
+                                       image_scope=image_scope, width=width, height=height)
+
+    @server.tool()
+    async def project_inspect_control(project_root: str, control_id: StrictStr, parameters: dict[str, Any] | None = None,
+                                      width: StrictInt | None = None, height: StrictInt | None = None) -> Any:
+        """用指定参数和尺寸试排单个控件，查看实例写法、使用位置、资源依赖与阻塞原因。无需 Unity。"""
+        return await asyncio.to_thread(unity.inspect_control, project_root, control_id,
+                                       parameters=parameters, width=width, height=height)
+
+    @server.tool()
+    async def project_find_repetitions(project_root: str, layout_id: StrictStr | None = None,
+                                        node_id: StrictStr | None = None, limit: StrictInt = 20,
+                                        offset: StrictInt = 0) -> Any:
+        """查找重复分组、可公开的文字和图像差异以及已有控件。可聚焦某页面或分组，结果供判断用途，不会自动合并。"""
+        return await asyncio.to_thread(projects.find_repetitions, project_root, layout_id, node_id,
+                                       limit=limit, offset=offset)
 
     @server.tool()
     async def project_add_reference(project_root: str, expected_revision: str, reference_id: str, source_path: str) -> Any:
@@ -412,7 +436,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
                                   nodes: list[dict[str, Any]], safe_area: dict[str, Any] | None = None,
                                   checks: dict[str, Any] | None = None,
                                   unity_adaptation: dict[str, Any] | None = None) -> Any:
-        """保存布局。用 control 节点引用 control_id 并传 parameters。图像引用 asset_id，文字引用 text_style_id。"""
+        """按 control_id 和 parameters 引用控件，图文引用 asset_id 或 text_style_id。保存后查看 reuse_suggestions。"""
         return await asyncio.to_thread(projects.save_layout, project_root, expected_revision, layout_id, name,
                                        width, height, background, nodes, safe_area, checks, unity_adaptation)
 

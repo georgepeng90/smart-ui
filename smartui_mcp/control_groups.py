@@ -199,9 +199,9 @@ def _match_groups(layout, groups, control_id, item):
     return matches, owners
 
 
-def match_group(layout, node_id, control_id, item):
-    """只读比较单个候选，返回可用的实例和页面节点到实例内部节点的映射。"""
-    groups = _fixed_groups(layout, [node_id])
+def match_group(layout, node_id, control_id, item, *, group=None):
+    """只读比较单个候选。已有固定尺寸分组索引时，直接传入对应节点。"""
+    groups = _fixed_groups(layout, [node_id]) if group is None else {node_id: group}
     matches, _ = _match_groups(layout, groups, control_id, item)
     return matches[node_id]
 
