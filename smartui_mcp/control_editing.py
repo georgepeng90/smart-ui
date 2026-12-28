@@ -2,15 +2,14 @@
 
 from .browser_preview import PreviewSession
 from .control_groups import extract_group, replace_groups
-from .layout import ProjectLayout
 from .page_dependencies import asset_source_issues, require_current_page_sources
 from .page_layouts import iter_layout_nodes, resolve_definition, validate_definition
 from .production_design import require_preserved_design_bases
 from .projects import ProjectError, _identifier, spec_sha256
-from .unity import _closure, _fields, catalog_revision
+from .unity import _fields, catalog_revision
 from .unity_builds import CONSTRUCTION, _bytes
-from .unity_contract import _BINDABLE_SLOTS, validate_catalog
-from .unity_recipes import recipe_layout, resolve_recipes
+from .unity_contract import _BINDABLE_SLOTS, validate_extracted_definition
+from .unity_recipes import recipe_layout, resolve_extracted_control
 
 
 def _group_targets(targets):
@@ -29,24 +28,17 @@ def _group_targets(targets):
     return pages
 
 
-def _definitions(registry, keys):
-    controls = registry["controls"]
-    return {key: controls[key]["definition"] for key in _closure(keys, controls)}
+def _add_control(snapshot, control_id, definition, recipe):
+    validate_extracted_definition(control_id, definition, snapshot.source)
+    snapshot.registry["controls"][control_id] = {"definition": definition, "prefab": None}
+    snapshot.construction["recipes"][control_id] = recipe
+    snapshot.definitions[control_id] = definition
+    snapshot.effective[control_id] = definition
+    item = resolve_extracted_control(control_id, recipe, snapshot.effective, snapshot.source)
+    snapshot.source["unity_controls"][control_id] = item
 
 
-def _add_control(source, registry, construction, control_id, definition, recipe):
-    registry["controls"][control_id] = {"definition": definition, "prefab": None}
-    construction["recipes"][control_id] = recipe
-    # 已有控件不会引用新 ID。外部控件的预览依赖可以与公开目录中的依赖不同。
-    recipes = {control_id: recipe}
-    for child in definition["dependencies"]:
-        for key in source["unity_controls"][child]["dependencies"]:
-            recipes[key] = construction["recipes"][key]
-    resolved = resolve_recipes(_definitions(registry, recipes), recipes, source)
-    source["unity_controls"][control_id] = resolved[control_id]
-
-
-def _check_selection(page, selected, bindings, effective, source, registry):
+def _check_selection(page, selected, bindings, effective):
     layout_id = page["id"]
     nodes = {node["id"]: node for node in iter_layout_nodes(page["definition"]["nodes"])}
     for node_id in selected:
@@ -64,8 +56,6 @@ def _check_selection(page, selected, bindings, effective, source, registry):
                 raise ProjectError(f"替换 {layout_id}/{node_id} 会移除嵌套实例 {child['id']} 的业务绑定")
             # 页面只能绑定直接声明的实例，移入控件后将无法再填写这些必需槽位。
             key = child["control_id"]
-            if key not in effective:
-                effective.update(validate_catalog(_definitions(registry, [key]), source))
             for slot_id, slot in effective[key]["slots"].items():
                 if slot["kind"] in _BINDABLE_SLOTS and slot["required"]:
                     raise ProjectError(f"替换 {layout_id}/{node_id} 会隐藏实例 {child['id']} "
@@ -127,7 +117,10 @@ class ControlEditor:
         pages = _group_targets(targets)
         root = self.projects._root(project_root)
         with self.projects._lock(root), PreviewSession() as preview:
-            source, revision, registry, registry_revision, construction, construction_revision = self.builder._read(root)
+            snapshot = self.builder.unity._read(root)
+            source, revision = snapshot.source, snapshot.source_revision
+            registry, registry_revision = snapshot.registry, snapshot.registry_revision
+            construction, construction_revision = snapshot.construction, snapshot.construction_revision
             self.projects._revision(root, expected_revision, revision)
             self.builder.unity._revision(expected_registry_revision, registry_revision)
             self.builder._revision(expected_construction_revision, construction_revision)
@@ -141,7 +134,6 @@ class ControlEditor:
             result = {}
             replacements = [None] * len(targets) if replace_source else []
             verified_images, checked_sources = set(), set()
-            effective = {}
             for layout_id, selected in pages.items():
                 page = source["layouts"].get(layout_id)
                 if page is None:
@@ -160,11 +152,10 @@ class ControlEditor:
                         require_current_page_sources(source, page, issues, preview_nodes=before["nodes"])
                         checked_sources.update(assets)
                     if extraction is not None:
-                        _add_control(source, registry, construction, control_id, definition, recipe)
+                        _add_control(snapshot, control_id, definition, recipe)
                         result.update(definition=definition, recipe=recipe)
                     if replace_source:
-                        _check_selection(page, selected, construction["bindings"].get(layout_id, {}),
-                                         effective, source, registry)
+                        _check_selection(page, selected, construction["bindings"].get(layout_id, {}), snapshot.effective)
                         self._replace_page(source, page, selected, control_id, replacements, before,
                                            preview, verified_images)
                 except (OSError, ValueError, ProjectError) as error:
@@ -173,8 +164,8 @@ class ControlEditor:
             if replacements:
                 require_preserved_design_bases(source, replacements)
             if operation == "apply":
-                layout = ProjectLayout(root)
-                artifacts = self.builder.unity._registry_artifacts(layout, source, registry)
+                layout = snapshot.layout
+                artifacts = self.builder.unity._registry_artifacts(snapshot, snapshot.uses())
                 if extraction is not None:
                     artifacts[layout.persistent(CONSTRUCTION)] = _bytes(construction)
                     registry_revision = catalog_revision(registry)
@@ -184,7 +175,7 @@ class ControlEditor:
                 else:
                     self.projects._publish_batch(layout, artifacts)
             elif extraction is not None:
-                self.builder.unity._check_registry_destination(ProjectLayout(root))
+                self.builder.unity._check_registry_destination(snapshot.layout)
             return {**result, "operation": operation, "revision": revision, "registry_revision": registry_revision,
                     "construction_revision": construction_revision, "control_id": control_id,
                     "replacements": replacements}

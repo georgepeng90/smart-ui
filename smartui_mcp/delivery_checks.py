@@ -1,7 +1,6 @@
 """正式构建与只读检查共用的静态交付条件。"""
 
 from .control_library import _asset_issues
-from .layout import ProjectLayout
 from .page_layouts import image_geometry, iter_layout_nodes
 from .unity import _closure
 from .unity_recipes import recipe_resource_ids
@@ -122,16 +121,17 @@ def pending_issues(layout, request, recipes):
                          kind=kind, id=key)
 
 
-def collect_issues(builder, root, source, registry, construction, control_ids, page_ids):
+def collect_issues(builder, root, snapshot, control_ids, page_ids):
     """正式请求被拒绝后，汇总同一目标其余可独立查明的问题。"""
+    source, registry, construction = snapshot.source, snapshot.registry, snapshot.construction
     issues, assets, styles = [], set(), set()
     config = construction["config"]
     if config is None:
         issues.append(_issue("config_missing", "请先配置 Unity fonts；无文字控件可使用空字体映射"))
-    if not ProjectLayout(root).is_unity:
+    if not snapshot.layout.is_unity:
         issues.append(_issue("unity_project", "Unity 构建需要在含 Assets 和 ProjectSettings 的 Unity 工程内创建项目"))
     selected = set(control_ids)
-    effective = builder.unity._effective(registry, source)
+    effective = snapshot.effective
     controls = source["unity_controls"]
 
     def inspect(layout, owner, button=None, *, generated=True):
@@ -168,7 +168,7 @@ def collect_issues(builder, root, source, registry, construction, control_ids, p
         issues.extend(binding_issues(effective, instances, page_id, bindings))
     ordered = _closure(selected, registry["controls"])
     dependencies = [key for key in ordered if key not in control_ids]
-    for key, issue in builder.unity._prefab_issues(root, registry, effective, dependencies).items():
+    for key, issue in builder.unity._prefab_issues(snapshot, dependencies).items():
         issues.append(_issue(issue["code"], f"请先构建或核对依赖控件 {key}：{issue['message']}", control_id=key))
     for key in ordered:
         if key not in controls:

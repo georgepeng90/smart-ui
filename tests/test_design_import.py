@@ -133,10 +133,10 @@ def test_plan_and_single_publication_use_real_images_and_preserve_editable_defin
 
         monkeypatch.setattr(store, method, call)
 
-    for method in ("_read", "_revision", "_write", "_publish_batch"):
+    for method in ("_read_source", "_revision", "_write", "_publish_batch"):
         track(method)
     plan = import_design(store, root, revision, layouts, images)
-    assert calls == ["_read", "_revision"]
+    assert calls == ["_read_source", "_revision"]
     assert plan["operation"] == "plan" and plan["revision"] == revision
     assert plan["affected_layout_ids"] == ["first", "second"] and not plan["stale_layout_ids"]
     assert all(page["reuse_suggestions"][0]["count"] == 2 for page in plan["layouts"].values())
@@ -145,7 +145,7 @@ def test_plan_and_single_publication_use_real_images_and_preserve_editable_defin
     calls.clear()
     saved = import_design(store, root, revision, layouts, images, operation="apply",
                           expected_plan_sha256=plan["plan_sha256"])
-    assert calls == ["_read", "_revision", "_write", "_publish_batch"]
+    assert calls == ["_read_source", "_revision", "_write", "_publish_batch"]
     assert saved == plan | {"operation": "apply", "revision": saved["revision"]}
     assert saved["revision"] != revision and (layouts, images) == supplied
     state = ProjectStore().context(root)["data"]
@@ -163,7 +163,7 @@ def test_plan_and_single_publication_use_real_images_and_preserve_editable_defin
     calls.clear()
     again = import_design(store, root, saved["revision"], layouts, images, operation="apply",
                           expected_plan_sha256=repeat["plan_sha256"])
-    assert calls == ["_read", "_revision"] and again["revision"] == saved["revision"]
+    assert calls == ["_read_source", "_revision"] and again["revision"] == saved["revision"]
     assert not again["affected_layout_ids"] and not again["stale_layout_ids"]
     assert all(entry["status"] == "unchanged" for group in ("layouts", "images") for entry in again[group].values())
 

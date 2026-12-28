@@ -253,6 +253,17 @@ def _merge_interface(base, local, fields, label):
     return {**base, **local}
 
 
+def _catalog_sources(state):
+    typography = state["typography"]
+    return {"source_component_ids": state["components"], "asset_ids": state["images"],
+            "text_style_ids": typography["styles"] if typography is not None else {}}
+
+
+def validate_extracted_definition(identifier, definition, state):
+    """提取只会新增无基础控件的定义，嵌套依赖来自已经解析的页面实例。"""
+    _validate_control(identifier, definition, _catalog_sources(state))
+
+
 def _validate_control(identifier, definition, sources):
     label = f"控件 {identifier}"
     for field, references in sources.items():
@@ -299,15 +310,25 @@ def _validate_control(identifier, definition, sources):
 
 def validate_catalog(controls: dict, state: dict) -> dict:
     """校验当前目录，返回各控件继承解析后的定义。"""
+    return resolve_catalog(parse_definitions(controls), state)
+
+
+def parse_definitions(controls):
+    """把原始登记规范化，保留变体自身的声明。"""
     if not isinstance(controls, dict):
         raise ProjectError("Unity 控件目录必须是对象")
     for identifier in controls:
         _identifier(identifier, f"控件 ID {identifier!r}")
     _unique_ids(controls, "控件目录")
-    definitions = {
+    return {
         identifier: parse_model(ControlDefinition, value, f"控件 {identifier}")
         for identifier, value in controls.items()
     }
+
+
+def resolve_catalog(declared, state):
+    """根据校验过的本地声明解析依赖，继承结果不能写回变体的原始定义。"""
+    definitions = dict(declared)
     graph = TopologicalSorter()
     for identifier, definition in definitions.items():
         base = definition["base_control_id"]
@@ -325,15 +346,14 @@ def validate_catalog(controls: dict, state: dict) -> dict:
         chain = " -> ".join(error.args[1])
         raise ProjectError(f"控件继承与嵌套依赖形成循环：{chain}") from error
 
-    typography = state["typography"]
-    sources = {"source_component_ids": state["components"], "asset_ids": state["images"],
-               "text_style_ids": typography["styles"] if typography is not None else {}}
+    sources = _catalog_sources(state)
     ancestors = {}
     for identifier in order:
         definition = definitions[identifier]
         base_id = definition["base_control_id"]
         ancestors[identifier] = set()
         if base_id is not None:
+            definition = definitions[identifier] = definition.copy()
             base = definitions[base_id]
             ancestors[identifier] = {base_id} | ancestors[base_id]
             conflicts = ancestors[identifier].intersection(definition["dependencies"])

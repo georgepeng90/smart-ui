@@ -1,13 +1,15 @@
 """维护 Unity 控件目录、文件登记及尚未执行导入的交付协议。"""
 
 from copy import deepcopy
+from dataclasses import dataclass, field
 import json
 import re
 
+from . import unity_contract
 from .layout import ProjectLayout
 from .projects import ProjectError, ProjectStore, _identifier, _json, _sha, spec_sha256
 from .unity_contract import (ControlDefinition, HandoffManifest, HandoffRequest, ManifestPrefab,
-                             SlotSource, parse_model, validate_catalog, validate_handoff)
+                             SlotSource, parse_model, validate_handoff)
 from .unity_prefabs import inspect_prefab, verify_prefab
 
 
@@ -20,23 +22,37 @@ def catalog_revision(registry):
     return spec_sha256({key: registry[key] for key in ("schema_version", "controls", "handoffs")})
 
 
-def layout_usage_artifacts(projects, root, source, previous):
-    """只在已保存页面的控件引用发生变化时，随页面一起更新控件目录。"""
-    from .page_layouts import iter_layout_nodes
+@dataclass
+class UnitySnapshot:
+    """同一项目锁内读取的制作资料、公开目录和构建资料。"""
+    layout: ProjectLayout
+    source: dict
+    source_revision: str
+    construction: dict
+    construction_revision: str | None
+    registry: dict | None = None
+    registry_revision: str | None = None
+    definitions: dict = field(default_factory=dict)
+    effective: dict = field(default_factory=dict)
+    prefab_checks: dict = field(default_factory=dict)
 
-    def references(definition):
-        if definition is None:
-            return []
-        return [(node["control_id"], node["id"]) for node in iter_layout_nodes(definition["nodes"])
-                if node["kind"] == "control"]
+    def set_definition(self, control_id, definition):
+        """只解析本次输入，复用其它控件的声明，重新核对依赖和继承关系。"""
+        public = parse_model(ControlDefinition, definition, f"控件 {control_id}")
+        records = self.registry["controls"]
+        previous = records.get(control_id)
+        records[control_id] = {"definition": public, "prefab": previous["prefab"] if previous is not None else None}
+        self.definitions = self.definitions | {control_id: public}
+        self.effective = unity_contract.resolve_catalog(self.definitions, self.source)
 
-    if all(references(old) == references(source["layouts"][key]["definition"]) for key, old in previous.items()):
-        return {}
-    layout = ProjectLayout(root)
-    if not layout.persistent(REGISTRY).exists():
-        return {}
-    unity = UnityStore(projects)
-    return unity._registry_artifacts(layout, source, unity._read_registry(layout))
+    def uses(self, selected=None):
+        from .control_library import control_uses
+
+        return control_uses(self.source, self.registry, self.registry["controls"] if selected is None else selected)
+
+    def versions(self):
+        return {"source_revision": self.source_revision, "registry_revision": self.registry_revision,
+                "construction_revision": self.construction_revision}
 
 
 def _fields(value, expected, label):
@@ -97,15 +113,33 @@ class UnityStore:
     def __init__(self, projects=None):
         self.projects = projects if projects is not None else ProjectStore()
 
-    def _read(self, root):
-        source, source_revision = self.projects._read(root)
+    def _read(self, root, *, require_catalog=True):
+        from .unity_builds import read_construction
+        from .unity_recipes import resolve_recipes
+
         layout = ProjectLayout(root)
-        if not layout.persistent(REGISTRY).exists():
-            return source, source_revision, {"schema_version": 1, "controls": {}, "handoffs": {},
-                                            "document_sha256": None}, None
-        registry = self._read_registry(layout)
-        self._effective(registry, source)
-        return source, source_revision, registry, catalog_revision(registry)
+        source, source_revision = self.projects._read_source(layout)
+        construction, revision = read_construction(root, layout=layout)
+        recipes = construction["recipes"]
+        snapshot = UnitySnapshot(layout, source, source_revision, construction, revision)
+        if require_catalog or recipes:
+            self.load_catalog(snapshot)
+        source["unity_controls"] = (resolve_recipes(snapshot.definitions, recipes, source, effective=snapshot.effective)
+                                    if recipes else {})
+        return snapshot
+
+    def load_catalog(self, snapshot):
+        """普通页面无制作定义时，只有变更已登记引用才需要读取公开目录。"""
+        if snapshot.registry is not None:
+            return
+        if snapshot.layout.persistent(REGISTRY).exists():
+            snapshot.registry = self._read_registry(snapshot.layout)
+            records = snapshot.registry["controls"]
+            snapshot.definitions = unity_contract.parse_definitions({key: item["definition"] for key, item in records.items()})
+            snapshot.effective = unity_contract.resolve_catalog(snapshot.definitions, snapshot.source)
+            snapshot.registry_revision = catalog_revision(snapshot.registry)
+        else:
+            snapshot.registry = {"schema_version": 1, "controls": {}, "handoffs": {}, "document_sha256": None}
 
     def _read_registry(self, layout):
         try:
@@ -117,14 +151,8 @@ class UnityStore:
             for collection in ("controls", "handoffs"):
                 if not isinstance(registry[collection], dict):
                     raise ProjectError(f"{REGISTRY}.{collection} 必须是对象")
-                seen = {}
-                for key in registry[collection]:
-                    _identifier(key, collection)
-                    self.projects._check_id_collision(seen, key, collection)
-                    seen[key] = True
             for key, record in registry["controls"].items():
                 _fields(record, {"definition", "prefab"}, f"控件 {key}")
-                _model(ControlDefinition, record["definition"], f"控件 {key}")
                 if record["prefab"] is not None:
                     prefab = record["prefab"]
                     _fields(prefab, {"file", "contract_sha256", "slot_sources"}, f"控件 {key} 预制体登记")
@@ -135,7 +163,11 @@ class UnityStore:
                     for slot, binding in prefab["slot_sources"].items():
                         _identifier(slot, f"控件 {key} 槽位")
                         _model(SlotSource, binding, f"控件 {key} 槽位 {slot}")
+            seen = {}
             for key, record in registry["handoffs"].items():
+                _identifier(key, "handoffs")
+                self.projects._check_id_collision(seen, key, "handoffs")
+                seen[key] = True
                 _fields(record, {"request", "manifest", "page_signatures"}, f"接入计划 {key}")
                 _model(HandoffRequest, record["request"], f"接入计划 {key}")
                 _fields(record["manifest"], {"path", "sha256"}, f"接入计划 {key} 清单")
@@ -178,10 +210,6 @@ class UnityStore:
             raise ProjectError(f"接入清单 {handoff_id} 的项目或交付标识不一致")
 
     @staticmethod
-    def _effective(registry, source):
-        return validate_catalog({key: item["definition"] for key, item in registry["controls"].items()}, source)
-
-    @staticmethod
     def _slot_sources(registry, effective, control_id, local):
         base_id = registry["controls"][control_id]["definition"]["base_control_id"]
         inherited = {}
@@ -207,22 +235,22 @@ class UnityStore:
         return result
 
     @staticmethod
-    def _prefab_issues(root, registry, effective, control_ids, *, written_controls=()):
-        issues = {}
-        checked = set()
+    def _prefab_issues(snapshot, control_ids, *, written_controls=()):
+        registry, effective = snapshot.registry, snapshot.effective
+        # 执行后由回执复核刚写出的控件，不能把这次局部核对当作完整文件检查。
+        checked = {} if written_controls else snapshot.prefab_checks
 
         def check(key):
             if key in checked:
-                return
-            checked.add(key)
+                return checked[key]
             record = registry["controls"][key]
             prefab = record["prefab"]
             if prefab is None:
-                issues[key] = {"code": "not_registered", "message": "尚未登记实际预制体文件"}
-                return
+                checked[key] = {"code": "not_registered", "message": "尚未登记实际预制体文件"}
+                return checked[key]
             try:
                 if key not in written_controls:
-                    verify_prefab(root, prefab["file"])
+                    verify_prefab(snapshot.layout.root, prefab["file"])
                 if prefab["contract_sha256"] != _contract(effective[key]):
                     raise ProjectError("控件契约已改变，须核对预制体后重新登记")
                 definition = record["definition"]
@@ -231,40 +259,37 @@ class UnityStore:
                     dependencies.append(definition["base_control_id"])
                 expected_sources = []
                 for dependency in dependencies:
-                    check(dependency)
-                    if dependency in issues:
-                        raise ProjectError(f"依赖控件 {dependency} 未就绪：{issues[dependency]['message']}")
+                    issue = check(dependency)
+                    if issue:
+                        raise ProjectError(f"依赖控件 {dependency} 未就绪：{issue['message']}")
                     target = registry["controls"][dependency]["prefab"]
                     expected_sources.append(target["file"]["guid"])
                 if sorted(expected_sources) != prefab["file"]["source_guids"]:
                     raise ProjectError("基础或嵌套控件的 GUID 与登记的源预制体连接不一致")
                 if prefab["slot_sources"] != UnityStore._slot_sources(registry, effective, key, prefab["file"]["slot_bindings"]):
                     raise ProjectError("继承槽位的对象身份已改变，须重新核对并登记")
+                checked[key] = None
             except ProjectError as error:
                 # 目录检查显式列出错误；交付入口会拒绝任何未就绪控件。
-                issues[key] = {"code": "prefab_invalid", "message": str(error)}
+                checked[key] = {"code": "prefab_invalid", "message": str(error)}
+            return checked[key]
 
-        for key in control_ids:
-            check(key)
-        return issues
+        return {key: issue for key in control_ids if (issue := check(key))}
 
-    def _control_entries(self, root, source, registry, effective, selected):
-        from .control_library import control_uses
-
-        issues = self._prefab_issues(root, registry, effective, selected)
-        uses = control_uses(source, registry, selected)
+    def _control_entries(self, snapshot, uses):
+        issues = self._prefab_issues(snapshot, uses)
         controls = {}
-        for key in selected:
-            record = registry["controls"][key]
-            controls[key] = deepcopy(record) | {"effective_definition": effective[key], "uses": uses[key],
+        for key, locations in uses.items():
+            record = snapshot.registry["controls"][key]
+            controls[key] = deepcopy(record) | {"effective_definition": snapshot.effective[key], "uses": locations,
                 "file_status": "not_registered" if record["prefab"] is None else "invalid" if key in issues else "file_checked",
                 "issue": issues.get(key), "unity_validation": "not_performed"}
         return controls
 
-    def _context(self, root, source, source_revision, registry, revision):
-        effective = self._effective(registry, source)
-        controls = self._control_entries(root, source, registry, effective, registry["controls"])
-        return {"project_root": str(root), "revision": revision, "source_revision": source_revision,
+    def _context(self, root, snapshot, uses):
+        registry, revision = snapshot.registry, snapshot.registry_revision
+        controls = self._control_entries(snapshot, uses)
+        return {"project_root": str(root), "revision": revision, "source_revision": snapshot.source_revision,
                 "schema_version": 1, "configured": revision is not None, "controls": controls,
                 "handoffs": deepcopy(registry["handoffs"]),
                 "document": str(root / ProjectLayout.data_root / DOCUMENT) if revision is not None else None}
@@ -272,17 +297,8 @@ class UnityStore:
     def context(self, project_root):
         root = self.projects._root(project_root)
         with self.projects._lock(root):
-            source, source_revision, registry, revision = self._read(root)
-            return self._context(root, source, source_revision, registry, revision)
-
-    def _read_library(self, root):
-        from .unity_builds import read_construction
-
-        source, source_revision, registry, revision = self._read(root)
-        construction, construction_revision = read_construction(root)
-        versions = {"source_revision": source_revision, "registry_revision": revision,
-                    "construction_revision": construction_revision}
-        return source, registry, self._effective(registry, source), construction["recipes"], versions
+            snapshot = self._read(root)
+            return self._context(root, snapshot, snapshot.uses())
 
     def search_reusable(self, project_root, query, *, image_scope="public", width=None, height=None):
         from .control_library import matches_control, requested_size, search_library
@@ -295,10 +311,11 @@ class UnityStore:
             raise ProjectError("query 必须是字符串")
         query = query.strip().casefold()
         with self.projects._lock(root):
-            source, registry, effective, recipes, versions = self._read_library(root)
-            selected = [key for key in registry["controls"] if matches_control(query, key, effective[key])]
-            entries = self._control_entries(root, source, registry, effective, selected)
-            return versions | search_library(source, entries, recipes, query, image_scope, size)
+            snapshot = self._read(root)
+            selected = [key for key, item in snapshot.effective.items() if matches_control(query, key, item)]
+            entries = self._control_entries(snapshot, snapshot.uses(selected))
+            return snapshot.versions() | search_library(
+                snapshot.source, entries, snapshot.construction["recipes"], query, image_scope, size)
 
     def inspect_control(self, project_root, control_id, *, parameters=None, width=None, height=None):
         from .control_library import inspect_instance, requested_size
@@ -309,44 +326,41 @@ class UnityStore:
         if parameters is not None and not isinstance(parameters, dict):
             raise ProjectError("parameters 必须是按公开参数 ID 组织的对象")
         with self.projects._lock(root):
-            source, registry, effective, recipes, versions = self._read_library(root)
-            if control_id not in effective:
+            snapshot = self._read(root)
+            if control_id not in snapshot.effective:
                 raise ProjectError(f"控件不存在：{control_id}")
-            entry = self._control_entries(root, source, registry, effective, [control_id])[control_id]
-            return versions | inspect_instance(source, control_id, entry, recipes.get(control_id), parameters or {}, size)
+            entry = self._control_entries(snapshot, snapshot.uses([control_id]))[control_id]
+            recipe = snapshot.construction["recipes"].get(control_id)
+            return snapshot.versions() | inspect_instance(snapshot.source, control_id, entry, recipe, parameters or {}, size)
 
     def define_control(self, project_root, expected_revision, control_id, definition):
+        from .unity_recipes import validate_control_update
+
         root = self.projects._root(project_root)
         _identifier(control_id, "control_id")
-        definition = _model(ControlDefinition, definition, f"控件 {control_id}")
         with self.projects._lock(root):
-            source, source_revision, registry, revision = self._read(root)
-            self._revision(expected_revision, revision)
-            self.projects._check_id_collision(registry["controls"], control_id, "control_id")
-            previous = registry["controls"].get(control_id)
-            registry["controls"][control_id] = {"definition": definition,
-                "prefab": previous["prefab"] if previous is not None else None}
-            from .unity_builds import read_construction
-            from .unity_recipes import validate_control_update
-            construction, _ = read_construction(root)
-            validate_control_update(source, registry, construction["recipes"], control_id)
-            return self._write(root, source, source_revision, registry)
+            snapshot = self._read(root)
+            self._revision(expected_revision, snapshot.registry_revision)
+            self.projects._check_id_collision(snapshot.registry["controls"], control_id, "control_id")
+            snapshot.set_definition(control_id, definition)
+            validate_control_update(snapshot, control_id)
+            return self._write(root, snapshot)
 
     def register_prefab(self, project_root, expected_revision, control_id, path, guid, slot_bindings):
         root = self.projects._root(project_root)
         with self.projects._lock(root):
-            source, source_revision, registry, revision = self._read(root)
-            self._revision(expected_revision, revision)
+            snapshot = self._read(root)
+            self._revision(expected_revision, snapshot.registry_revision)
+            registry, effective = snapshot.registry, snapshot.effective
             if control_id not in registry["controls"]:
                 raise ProjectError(f"控件不存在：{control_id}")
-            effective = self._effective(registry, source)
             slot_sources = self._slot_sources(registry, effective, control_id, slot_bindings)
             record = registry["controls"][control_id]
             definition = record["definition"]
             dependencies = list(definition["dependencies"])
             if definition["base_control_id"] is not None:
                 dependencies.append(definition["base_control_id"])
-            issues = self._prefab_issues(root, registry, effective, dependencies)
+            issues = self._prefab_issues(snapshot, dependencies)
             source_guids = []
             for dependency in dependencies:
                 if dependency in issues:
@@ -361,7 +375,8 @@ class UnityStore:
                     raise ProjectError(f"预制体 {path} 已由控件 {other} 登记；请引用已有控件")
             record["prefab"] = {"file": file, "slot_sources": slot_sources,
                                  "contract_sha256": _contract(effective[control_id])}
-            return self._write(root, source, source_revision, registry)
+            snapshot.prefab_checks[control_id] = None
+            return self._write(root, snapshot)
 
     @staticmethod
     def _revision(expected, current):
@@ -376,30 +391,46 @@ class UnityStore:
             raise ProjectError(f"Unity 目录文档未登记，不能覆盖：{DOCUMENT}")
         return registry_path, document_path
 
-    def _registry_artifacts(self, layout, source, registry):
+    def layout_usage_artifacts(self, snapshot, previous):
+        """只在已保存页面的控件引用发生变化时，随页面一起更新控件目录。"""
+        from .page_layouts import iter_layout_nodes
+
+        def references(definition):
+            if definition is None:
+                return []
+            return [(node["control_id"], node["id"]) for node in iter_layout_nodes(definition["nodes"])
+                    if node["kind"] == "control"]
+
+        pages = snapshot.source["layouts"]
+        if all(references(old) == references(pages[key]["definition"]) for key, old in previous.items()):
+            return {}
+        self.load_catalog(snapshot)
+        if snapshot.registry_revision is None:
+            return {}
+        return self._registry_artifacts(snapshot, snapshot.uses())
+
+    def _registry_artifacts(self, snapshot, usage):
         """生成相互对应的控件登记和说明文档，交给调用方统一发布。"""
-        registry_path, document_path = self._check_registry_destination(layout)
-        effective = self._effective(registry, source)
-        document = self._render(source, registry, effective).encode("utf-8")
+        registry_path, document_path = self._check_registry_destination(snapshot.layout)
+        registry = snapshot.registry
+        document = self._render(registry, snapshot.effective, usage).encode("utf-8")
         registry["document_sha256"] = _sha(document)
         payload = (_json(registry) + "\n").encode("utf-8")
         return {document_path: document, registry_path: payload}
 
-    def _write(self, root, source, source_revision, registry, artifacts=None, *, include_catalog=True):
-        layout = ProjectLayout(root)
+    def _write(self, root, snapshot, artifacts=None, *, include_catalog=True):
         files = dict(artifacts or {})
-        files.update(self._registry_artifacts(layout, source, registry))
-        revision = catalog_revision(registry)
-        result = (self._context(root, source, source_revision, registry, revision) if include_catalog
-                  else {"project_root": str(root), "revision": revision, "source_revision": source_revision})
-        self.projects._publish_batch(layout, files)
+        usage = snapshot.uses()
+        files.update(self._registry_artifacts(snapshot, usage))
+        snapshot.registry_revision = catalog_revision(snapshot.registry)
+        result = (self._context(root, snapshot, usage) if include_catalog else
+                  {"project_root": str(root), "revision": snapshot.registry_revision,
+                   "source_revision": snapshot.source_revision})
+        self.projects._publish_batch(snapshot.layout, files)
         return result
 
     @staticmethod
-    def _render(source, registry, effective):
-        from .control_library import control_uses
-
-        usage = control_uses(source, registry, registry["controls"])
+    def _render(registry, effective, usage):
         lines = ["# Unity 基础控件目录与使用说明", "", "本文根据控件登记、接入计划和正式页面布局生成。历史由 Git 保存。", "",
                  "使用位置列出直接引用。页面引用嵌套控件时，可沿控件关系查到内部依赖。页面引用和接入计划均不表示预制体已生成。", "",
                  "预制体文件核对只覆盖文本对象标识、GUID、嵌套来源和摘要；Unity 导入、组件类型及运行效果尚未验证。", "",
@@ -485,10 +516,11 @@ class UnityStore:
         root = self.projects._root(project_root)
         _identifier(handoff_id, "handoff_id")
         with self.projects._lock(root):
-            source, source_revision, registry, revision = self._read(root)
-            self._revision(expected_revision, revision)
+            snapshot = self._read(root)
+            self._revision(expected_revision, snapshot.registry_revision)
+            source, registry, effective = snapshot.source, snapshot.registry, snapshot.effective
             self.projects._check_id_collision(registry["handoffs"], handoff_id, "handoff_id")
-            layout = ProjectLayout(root)
+            layout = snapshot.layout
             path = layout.persistent(f"unity/handoffs/{handoff_id}.json")
             relative = path.relative_to(root).as_posix()
             previous = registry["handoffs"].get(handoff_id)
@@ -496,11 +528,10 @@ class UnityStore:
                 self._verify_handoff(path, source["project_id"], handoff_id, previous)
             elif path.exists():
                 raise ProjectError(f"未登记的接入清单已存在，不能覆盖：{relative}")
-            effective = self._effective(registry, source)
             request = validate_handoff(request, effective, source)
             selected = {node["control_id"] for page in request["pages"] for node in page["instances"]}
             closure = _closure(selected, registry["controls"])
-            issues = self._prefab_issues(root, registry, effective, closure)
+            issues = self._prefab_issues(snapshot, closure)
             for key in closure:
                 if key in issues:
                     raise ProjectError(f"无法准备接入，控件 {key}：{issues[key]['message']}")
@@ -537,7 +568,7 @@ class UnityStore:
                                        else "dependencies_changed" if old["dependency_sha256"] != dependency else "unchanged")
                 pages.append(deepcopy(page) | signatures[page["id"]])
             manifest = {"schema_version": 1, "kind": "smartui_unity_handoff", "project_id": source["project_id"],
-                        "handoff_id": handoff_id, "source_revision": source_revision,
+                        "handoff_id": handoff_id, "source_revision": snapshot.source_revision,
                         "adapter_id": request["adapter_id"], "adapter_version": request["adapter_version"],
                         "controls": controls, "assets": all_assets, "text_styles": all_styles,
                         "component_inputs": all_components, "pages": pages,
@@ -546,6 +577,6 @@ class UnityStore:
             payload = (_json(manifest) + "\n").encode("utf-8")
             registry["handoffs"][handoff_id] = {"request": request, "manifest": {"path": relative, "sha256": _sha(payload)},
                                                "page_signatures": signatures}
-            result = self._write(root, source, source_revision, registry, {path: payload})
+            result = self._write(root, snapshot, {path: payload})
             result.update(handoff=manifest, handoff_path=str(path), page_changes=changes)
             return result

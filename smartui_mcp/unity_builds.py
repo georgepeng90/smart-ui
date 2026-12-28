@@ -12,7 +12,6 @@ from .layout import ProjectLayout, UNITY_SPRITES
 from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
 from .unity import UnityStore, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
-from .unity_contract import ControlDefinition, parse_model
 from .unity_geometry import check_static_sizes
 from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
 from .unity_recipes import recipe_layout, recipe_resource_ids
@@ -186,43 +185,38 @@ class UnityBuildStore:
         self.projects = self.unity.projects
         self.cli = cli if cli is not None else UnityCliClient()
 
-    def _read(self, root):
-        source, source_revision, registry, registry_revision = self.unity._read(root)
-        construction, revision = read_construction(root)
-        return source, source_revision, registry, registry_revision, construction, revision
-
     @staticmethod
     def _revision(expected, revision):
         if expected != revision or (expected is not None and not isinstance(expected, str)):
             raise ProjectError("Unity 构建资料 revision 冲突，请重新读取；首次使用 null")
 
-    def _save(self, root, construction):
-        layout = ProjectLayout(root)
+    def _save(self, snapshot):
+        layout, construction = snapshot.layout, snapshot.construction
         self.projects._publish_batch(layout, {layout.persistent(CONSTRUCTION): _bytes(construction)})
         return {"revision": spec_sha256(construction), "construction": deepcopy(construction)}
 
     def context(self, project_root):
         root = self.projects._root(project_root)
         with self.projects._lock(root):
-            source, source_revision, _, registry_revision, construction, revision = self._read(root)
+            snapshot = self.unity._read(root)
             operations = []
-            layout = ProjectLayout(root)
+            layout = snapshot.layout
             for path in sorted(layout.persistent(OPERATIONS).glob("*/operation.json")):
                 operation = self._operation_record(layout, path.parent.name)
                 operations.append({key: operation[key] for key in ("request_id", "status", "operation", "error")})
-            return {"revision": revision, "source_revision": source_revision, "registry_revision": registry_revision,
-                    "construction": construction, "data_root": ProjectLayout(root).data_root,
-                    "controls": source["unity_controls"], "operations": operations,
+            return {"revision": snapshot.construction_revision, "source_revision": snapshot.source_revision,
+                    "registry_revision": snapshot.registry_revision, "construction": snapshot.construction,
+                    "data_root": layout.data_root, "controls": snapshot.source["unity_controls"], "operations": operations,
                     "validation": "editor_execution_required"}
 
     def configure(self, project_root, expected_revision, config):
         root = self.projects._root(project_root)
         config = _config(config)
         with self.projects._lock(root):
-            *_, construction, revision = self._read(root)
-            self._revision(expected_revision, revision)
-            construction["config"] = config
-            return self._save(root, construction)
+            snapshot = self.unity._read(root)
+            self._revision(expected_revision, snapshot.construction_revision)
+            snapshot.construction["config"] = config
+            return self._save(snapshot)
 
     def define_recipe(self, project_root, expected_revision, control_id, recipe,
                       definition=None, expected_registry_revision=None):
@@ -230,48 +224,47 @@ class UnityBuildStore:
         root = self.projects._root(project_root)
         _identifier(control_id, "control_id")
         recipe = parse_recipe(recipe)
-        if definition is not None:
-            definition = parse_model(ControlDefinition, definition, f"控件 {control_id}")
-        elif expected_registry_revision is not None:
+        if definition is None and expected_registry_revision is not None:
             raise ProjectError("仅同时提供公开控件 definition 时才可指定 expected_registry_revision")
         with self.projects._lock(root):
-            source, source_revision, registry, registry_revision, construction, revision = self._read(root)
-            self._revision(expected_revision, revision)
+            snapshot = self.unity._read(root)
+            self._revision(expected_revision, snapshot.construction_revision)
+            construction = snapshot.construction
+            controls = snapshot.registry["controls"]
             if definition is not None:
-                self.unity._revision(expected_registry_revision, registry_revision)
-                self.projects._check_id_collision(registry["controls"], control_id, "control_id")
-                previous = registry["controls"].get(control_id)
-                registry["controls"][control_id] = {"definition": definition,
-                    "prefab": previous["prefab"] if previous is not None else None}
-            elif control_id not in registry["controls"]:
+                self.unity._revision(expected_registry_revision, snapshot.registry_revision)
+                self.projects._check_id_collision(controls, control_id, "control_id")
+                snapshot.set_definition(control_id, definition)
+            elif control_id not in controls:
                 raise ProjectError(f"请先定义公开控件：{control_id}")
             construction["recipes"][control_id] = recipe
-            validate_control_update(source, registry, construction["recipes"], control_id)
+            validate_control_update(snapshot, control_id)
             if definition is not None:
-                registered = self.unity._write(root, source, source_revision, registry,
-                                               {ProjectLayout(root).persistent(CONSTRUCTION): _bytes(construction)},
+                registered = self.unity._write(root, snapshot,
+                                               {snapshot.layout.persistent(CONSTRUCTION): _bytes(construction)},
                                                include_catalog=False)
                 return {"revision": spec_sha256(construction), "construction": deepcopy(construction),
                         "registry_revision": registered["revision"]}
-            return self._save(root, construction)
+            return self._save(snapshot)
 
     def set_bindings(self, project_root, expected_revision, page_id, bindings):
         root = self.projects._root(project_root)
         _identifier(page_id, "page_id")
         with self.projects._lock(root):
-            source, _, registry, _, construction, revision = self._read(root)
-            self._revision(expected_revision, revision)
-            self._bindings(source, registry, page_id, bindings)
-            construction["bindings"][page_id] = deepcopy(bindings)
-            return self._save(root, construction)
+            snapshot = self.unity._read(root)
+            self._revision(expected_revision, snapshot.construction_revision)
+            self._bindings(snapshot, page_id, bindings)
+            snapshot.construction["bindings"][page_id] = bindings
+            return self._save(snapshot)
 
-    def _bindings(self, source, registry, page_id, bindings, *, require_complete=False):
+    @staticmethod
+    def _bindings(snapshot, page_id, bindings, *, require_complete=False):
         from .page_layouts import iter_layout_nodes
+        source, effective = snapshot.source, snapshot.effective
         if page_id not in source["layouts"]:
             raise ProjectError(f"正式页面不存在：{page_id}")
         if not isinstance(bindings, dict):
             raise ProjectError("页面 bindings 必须是按实例 ID 组织的对象")
-        effective = self.unity._effective(registry, source)
         instances = {node["id"]: node for node in iter_layout_nodes(source["layouts"][page_id]["definition"]["nodes"])
                      if node["kind"] == "control"}
         for instance, node in instances.items():
@@ -288,7 +281,6 @@ class UnityBuildStore:
                     raise ProjectError(f"页面 {page_id}/{instance}/{slot} 必须是业务槽位的非空绑定键")
         if require_complete:
             _require_clear(binding_issues(effective, instances, page_id, bindings))
-        return deepcopy(bindings)
 
     def prepare(self, project_root, expected_revision, control_ids, page_ids, operation="plan", adopt_matching=False):
         from .page_layouts import reference_size_check
@@ -308,38 +300,40 @@ class UnityBuildStore:
         if control_ids and page_ids:
             raise ProjectError("请分开准备控件和页面请求，先构建并登记控件，再准备页面")
         with self.projects._lock(root):
-            source, source_revision, registry, registry_revision, construction, revision = self._read(root)
-            self._revision(expected_revision, revision)
+            snapshot = self.unity._read(root)
+            self._revision(expected_revision, snapshot.construction_revision)
+            construction = snapshot.construction
             self._ensure_idle(root)
             request_id = uuid4().hex
-            request = self._request(root, source, registry, construction, control_ids, page_ids, operation, request_id)
+            request = self._request(root, snapshot, control_ids, page_ids, operation, request_id)
             if adopt_matching:
                 request["adopt_matching"] = True
-            layout = ProjectLayout(root)
+            layout = snapshot.layout
             _require_clear(pending_issues(layout, request, construction["recipes"]))
             request_path = layout.persistent_relative(f"{OPERATIONS}/{request_id}/request.json")
             record = {"schema_version": 1, "request_id": request_id, "operation": operation, "status": "prepared",
-                      "request_sha256": _sha(_bytes(request)), "source_revision": source_revision,
-                      "registry_revision": registry_revision, "construction_revision": revision,
+                      "request_sha256": _sha(_bytes(request)), "source_revision": snapshot.source_revision,
+                      "registry_revision": snapshot.registry_revision, "construction_revision": snapshot.construction_revision,
                       "bindings": {key: deepcopy(construction["bindings"].get(key, {})) for key in page_ids},
                       "error": None, "result_sha256": None}
-            self.projects._publish_batch(ProjectLayout(root), {
+            self.projects._publish_batch(layout, {
                 root / request_path: _bytes(request), layout.persistent(f"{OPERATIONS}/{request_id}/operation.json"): _bytes(record)})
-            size_checks = {target["id"]: reference_size_check(source, target)
+            size_checks = {target["id"]: reference_size_check(snapshot.source, target)
                            for target in request["targets"] if target["kind"] == "page"}
             return {"request_id": request_id, "request_path": str(root / request_path), "request": request,
                     "reference_size_checks": size_checks,
                     "status": "prepared", "unity_execution": "not_performed"}
 
-    def _request(self, root, source, registry, construction, control_ids, page_ids, operation, request_id,
+    def _request(self, root, snapshot, control_ids, page_ids, operation, request_id,
                  *, check_dependency_inputs=True, written_controls=()):
+        source, registry, construction = snapshot.source, snapshot.registry, snapshot.construction
         config = construction["config"]
         if config is None:
             raise ProjectError("请先配置 Unity fonts；无文字控件可使用空字体映射")
-        layout = ProjectLayout(root)
+        layout = snapshot.layout
         if not layout.is_unity:
             raise ProjectError("Unity 构建需要在含 Assets 和 ProjectSettings 的 Unity 工程内创建项目")
-        effective = self.unity._effective(registry, source)
+        effective = snapshot.effective
         recipes, resolved = construction["recipes"], source["unity_controls"]
         for key in control_ids:
             if key not in recipes:
@@ -348,7 +342,7 @@ class UnityBuildStore:
                 raise ProjectError(f"外部控件 {key} 只登记和引用，不由构建器改写")
         page_nodes, selected = {}, set(control_ids)
         for page_id in page_ids:
-            self._bindings(source, registry, page_id, construction["bindings"].get(page_id, {}), require_complete=True)
+            self._bindings(snapshot, page_id, construction["bindings"].get(page_id, {}), require_complete=True)
             page_nodes[page_id] = _flat_nodes(source, source["layouts"][page_id]["definition"], recipes)
             selected.update(node["control_id"] for node in page_nodes[page_id] if node["kind"] == "control")
         graph = {}
@@ -377,14 +371,13 @@ class UnityBuildStore:
         # 先构建并登记控件，再单独构建页面；不让页面引用尚未核对的对象身份。
         dependencies = [key for key in ordered if key not in control_ids]
         if check_dependency_inputs:
-            issues = self.unity._prefab_issues(root, registry, effective, dependencies,
-                                               written_controls=written_controls)
+            issues = self.unity._prefab_issues(snapshot, dependencies, written_controls=written_controls)
             for key in dependencies:
                 if key in issues:
                     raise ProjectError(f"请先构建或核对依赖控件 {key}：{issues[key]['message']}")
         dependencies = [key for key in dependencies if recipes[key]["kind"] != "external"]
         if check_dependency_inputs and dependencies:
-            current = self._request(root, source, registry, construction, dependencies, [], "plan", request_id,
+            current = self._request(root, snapshot, dependencies, [], "plan", request_id,
                                      check_dependency_inputs=False, written_controls=written_controls)
             for target in current["targets"]:
                 key, kind = target["id"], target["kind"]
@@ -586,20 +579,20 @@ class UnityBuildStore:
 
     def _current_inputs(self, root, record, request, *, executed):
         """资料发生变化时只复核请求范围。执行后再由回执核对本次写出的文件。"""
-        source, source_revision, registry, registry_revision, construction, revision = self._read(root)
+        snapshot = self.unity._read(root)
         control_ids = [target["id"] for target in request["targets"] if target["kind"] != "page"]
-        if (source_revision, registry_revision, revision) == (
+        if (snapshot.source_revision, snapshot.registry_revision, snapshot.construction_revision) == (
                 record["source_revision"], record["registry_revision"], record["construction_revision"]):
             # 直接修改工程里的依赖 Prefab 不会改变 SmartUI 资料版本。
             if executed:
                 for key in request["controls"].keys() - set(control_ids):
-                    verify_prefab(root, registry["controls"][key]["prefab"]["file"])
-            return source, source_revision, registry
+                    verify_prefab(root, snapshot.registry["controls"][key]["prefab"]["file"])
+            return snapshot
 
         page_ids = [target["id"] for target in request["targets"] if target["kind"] == "page"]
-        if record["bindings"] != {key: construction["bindings"].get(key, {}) for key in page_ids}:
+        if record["bindings"] != {key: snapshot.construction["bindings"].get(key, {}) for key in page_ids}:
             raise ProjectError("Unity 请求所选页面的业务绑定已改变")
-        current = self._request(root, source, registry, construction, control_ids, page_ids,
+        current = self._request(root, snapshot, control_ids, page_ids,
                                 request["operation"], request["request_id"],
                                 written_controls=set(control_ids) if executed else ())
         if not executed:
@@ -614,7 +607,7 @@ class UnityBuildStore:
                            for before, after in zip(request["targets"], current["targets"], strict=True)
                            for field in fields)):
                 raise ProjectError("Unity 执行期间目标或依赖的制作输入已改变")
-        return source, source_revision, registry
+        return snapshot
 
     def execute(self, project_root, request_id):
         root = self.projects._root(project_root)
@@ -670,8 +663,8 @@ class UnityBuildStore:
                     raise ProjectError("Unity 结果与本次请求的身份或摘要不符")
                 if result.get("status") not in ("success", "failed") or not isinstance(result.get("targets"), list):
                     raise ProjectError("Unity 结果状态或目标列表无效")
-                source, source_revision, registry = self._current_inputs(root, record, request, executed=True)
-                effective = self.unity._effective(registry, source)
+                snapshot = self._current_inputs(root, record, request, executed=True)
+                registry, effective = snapshot.registry, snapshot.effective
                 expected = {(item["kind"], item["id"]): item for item in request["targets"]}
                 seen = set()
                 for item in result["targets"]:
@@ -719,9 +712,9 @@ class UnityBuildStore:
                               result_sha256=_sha(data), error=result.get("error"))
                 artifacts = {directory / "operation.json": _bytes(record)}
                 if request["operation"] != "plan":
-                    self.unity._write(root, source, source_revision, registry, artifacts, include_catalog=False)
+                    self.unity._write(root, snapshot, artifacts, include_catalog=False)
                 else:
-                    self.projects._publish_batch(ProjectLayout(root), artifacts)
+                    self.projects._publish_batch(snapshot.layout, artifacts)
                 return {"request_id": request_id, "status": record["status"], "result": result,
                         "bindings": record["bindings"], "runtime_validation": "not_performed"}
             except (ProjectError, ValueError, OSError, KeyError, TypeError) as error:

@@ -183,20 +183,13 @@ namespace SmartUI.UGUI.Editor
             }
 
             var targetControls = request.Targets.Where(target => target.Kind != "page").Select(target => target.Id).ToHashSet();
+            var requiredParameters = new Dictionary<string, List<string>>();
             foreach (var pair in request.Controls)
             {
                 BuildFiles.RequireId(pair.Key, "control");
                 var control = pair.Value;
                 PrefabAssets.RequireAssetPath(control.Path, true);
-                if (control.Slots == null || control.SlotSources == null || control.Parameters == null)
-                    throw new InvalidOperationException($"'{pair.Key}' has an incomplete control mapping.");
-                if (control.Layout == null)
-                    throw new InvalidOperationException($"'{pair.Key}' is missing its public layout.");
-                RequireControlSize(
-                    $"'{pair.Key}' design",
-                    control.Layout,
-                    control.Width,
-                    control.Height);
+                requiredParameters.Add(pair.Key, ValidateControlDefinition(pair.Key, control));
                 if (control.Guid != null)
                 {
                     var asset = PrefabAssets.RequirePrefab(control.Path, control.Guid);
@@ -234,7 +227,10 @@ namespace SmartUI.UGUI.Editor
                 }
                 else if (target.BaseControlId != null || target.Overrides.Length != 0)
                     throw new InvalidOperationException($"'{target.Id}' has overrides reserved for variants.");
-                ValidateNodes(target, CheckDependency);
+                ValidateNodes(
+                    target,
+                    CheckDependency,
+                    requiredParameters);
                 if (target.Kind != "page")
                     built.Add(target.Id);
             }
@@ -247,6 +243,53 @@ namespace SmartUI.UGUI.Editor
         }
 
         static bool Positive(float value) => value > 0 && !float.IsInfinity(value);
+
+        static List<string> ValidateControlDefinition(string id, Control control)
+        {
+            if (control.Slots == null || control.SlotSources == null || control.Parameters == null)
+                throw new InvalidOperationException($"'{id}' has an incomplete control mapping.");
+            var layout = control.Layout;
+            if (layout == null)
+                throw new InvalidOperationException($"'{id}' is missing its public layout.");
+            if (!Positive(control.Width) || !Positive(control.Height))
+                throw new InvalidOperationException($"'{id}' has an invalid design size {control.Width:G9} x {control.Height:G9}.");
+            RequireRange(
+                "width",
+                layout.MinWidth,
+                layout.MaxWidth);
+            RequireRange(
+                "height",
+                layout.MinHeight,
+                layout.MaxHeight);
+            RequireControlSize(
+                $"'{id}' design",
+                layout,
+                control.Width,
+                control.Height);
+
+            var required = new List<string>();
+            foreach (var pair in control.Parameters)
+            {
+                var parameter = pair.Value;
+                if (parameter?.SlotId == null || !control.Slots.TryGetValue(parameter.SlotId, out var slot) ||
+                    (slot?.Component, parameter.Property, parameter.ValueType) is not
+                        (("text", "text", "string") or ("image", "asset_id", "asset_id")))
+                    throw new InvalidOperationException($"'{id}' has unsupported parameter '{pair.Key}'.");
+                if (parameter.Required)
+                    required.Add(pair.Key);
+            }
+            return required;
+
+            void RequireRange(
+                string axis,
+                float minimum,
+                float? maximum)
+            {
+                if (!(minimum >= 0) || float.IsInfinity(minimum) ||
+                    maximum is float limit && (!Positive(limit) || minimum > limit))
+                    throw new InvalidOperationException($"'{id}' has invalid layout.min_{axis} {minimum:G9} or layout.max_{axis} {maximum?.ToString("G9") ?? "null"}.");
+            }
+        }
 
         static void RequireControlSize(
             string owner,
@@ -271,13 +314,15 @@ namespace SmartUI.UGUI.Editor
                 float minimum,
                 float? maximum)
             {
-                if (!(minimum >= 0 && minimum <= value && Positive(value)) ||
-                    maximum is float limit && (!Positive(limit) || value > limit))
+                if (value < minimum || value > maximum)
                     throw new InvalidOperationException($"{owner} {axis} {value:G9} does not satisfy layout.min_{axis} {minimum:G9} and layout.max_{axis} {maximum?.ToString("G9") ?? "null"}.");
             }
         }
 
-        void ValidateNodes(Target target, Action<string, string> requireDependency)
+        void ValidateNodes(
+            Target target,
+            Action<string, string> requireDependency,
+            Dictionary<string, List<string>> requiredParameters)
         {
             var nodes = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
             foreach (var node in target.Nodes)
@@ -315,26 +360,20 @@ namespace SmartUI.UGUI.Editor
                             control.Layout,
                             node.Width,
                             node.Height);
-                        if (node.Parameters == null || node.Parameters.Keys.Any(id => !control.Parameters.ContainsKey(id)))
-                            throw new InvalidOperationException($"'{node.Id}' has parameters incompatible with '{node.ControlId}'.");
-                        foreach (var pair in control.Parameters)
+                        if (node.Parameters == null)
+                            throw new InvalidOperationException($"'{node.Id}' is missing its parameter mapping.");
+                        foreach (var pair in node.Parameters)
                         {
-                            var parameter = pair.Value;
-                            if (!control.Slots.TryGetValue(parameter.SlotId, out var slot) ||
-                                !((slot.Component == "text" && parameter.Property == "text" && parameter.ValueType == "string") ||
-                                  (slot.Component == "image" && parameter.Property == "asset_id" && parameter.ValueType == "asset_id")))
-                                throw new InvalidOperationException($"'{node.ControlId}' has unsupported parameter '{pair.Key}'.");
-                            if (!node.Parameters.TryGetValue(pair.Key, out var value))
-                            {
-                                if (parameter.Required)
-                                    throw new InvalidOperationException($"'{node.Id}' is missing required parameter '{pair.Key}'.");
-                                continue;
-                            }
-                            if (value.Type != JTokenType.String)
+                            if (!control.Parameters.TryGetValue(pair.Key, out var parameter))
+                                throw new InvalidOperationException($"'{node.Id}' has unknown parameter '{pair.Key}' for '{node.ControlId}'.");
+                            if (pair.Value?.Type != JTokenType.String)
                                 throw new InvalidOperationException($"'{node.Id}.{pair.Key}' must be a string.");
                             if (parameter.Property == "asset_id")
-                                resources.Image((string)value);
+                                resources.Image((string)pair.Value);
                         }
+                        foreach (var name in requiredParameters[node.ControlId])
+                            if (!node.Parameters.ContainsKey(name))
+                                throw new InvalidOperationException($"'{node.Id}' is missing required parameter '{name}'.");
                         break;
                     default: throw new InvalidOperationException($"'{node.Id}' uses unsupported node type '{node.Kind}'.");
                 }

@@ -4,6 +4,9 @@ from copy import deepcopy
 
 import pytest
 
+from smartui_mcp import unity_recipes
+from smartui_mcp.control_groups import extract_group
+from smartui_mcp.page_layouts import expand_preview_controls
 from smartui_mcp.projects import ProjectError
 from smartui_mcp.unity_recipes import control_preview, parse_recipe, resolve_recipes
 
@@ -255,3 +258,112 @@ def test_parse_recipe_rejects_unknown_fields_reserved_id_and_duplicate_overrides
     overrides = recipes["alt"]["overrides"]
     with pytest.raises(ProjectError, match="重复声明"):
         parse_recipe({"kind": "variant", "overrides": overrides * 2})
+
+
+def test_instances_reuse_static_validation_and_keep_independent_nodes(button_inputs, monkeypatch):
+    checks = []
+    validate = unity_recipes.validate_definition
+
+    def record(**layout):
+        checks.append(layout["nodes"][0]["id"])
+        return validate(**layout)
+
+    monkeypatch.setattr(unity_recipes, "validate_definition", record)
+    controls = resolve_recipes(*button_inputs)
+    assert sorted(checks) == ["bg", "bg", "inner"]
+    before = deepcopy(controls)
+    with monkeypatch.context() as check:
+        check.setattr(unity_recipes, "_node_index", lambda nodes: pytest.fail("无覆盖的实例不需要节点索引"))
+        first = control_preview(controls, "wrapper", {})
+        second = control_preview(controls, "wrapper", {})
+    first["nodes"][0]["parameters"]["caption"] = "修改"
+    assert second["nodes"][0]["parameters"]["caption"] == "嵌套"
+    nodes = [node("control", f"copy{i}", control_id="alt", parameters={"caption": str(i)}) for i in range(20)]
+    expanded = expand_preview_controls({"unity_controls": controls}, nodes)
+    assert [group["children"][1]["text"] for group in expanded.nodes] == [str(i) for i in range(20)]
+    assert controls == before
+    assert len(checks) == 3
+
+
+@pytest.mark.parametrize(("layout", "width", "reason"), [
+    ({"direction": "row", "align": "baseline"}, 100, "基线分组"),
+    ({"direction": "row"}, "content", "content"),
+])
+@pytest.mark.parametrize("at_root", [True, False])
+def test_multiline_overrides_check_the_immediate_group(button_inputs, layout, width, reason, at_root):
+    definitions, recipes, state = button_inputs
+    button = recipes["button"]
+    title = button["nodes"][1]
+    del title["x"], title["y"]
+    title["width"] = width
+    if at_root:
+        button["root_layout"] = layout
+        button["nodes"] = [title]
+        button["button"] = None
+        button["slots"] = {"title": button["slots"]["title"]}
+        definitions["button"].update(slots={"title": slot("text")}, states={})
+        recipes["alt"]["overrides"] = []
+    else:
+        button["nodes"][1] = node("group", "row", layout=layout, children=[title])
+    state["unity_controls"] = resolve_recipes(definitions, recipes, state)
+    instance = node("control", "copy", control_id="alt", parameters={"caption": "A\nB"})
+    with pytest.raises(ValueError, match=f"copy.*alt.*caption.*title.*{reason}.*单行"):
+        expand_preview_controls(state, [instance])
+
+    recipes["wrapper"]["nodes"][0]["parameters"]["caption"] = "A\nB"
+    with pytest.raises(ProjectError, match=f"wrapper.*inner.*alt.*caption.*title.*{reason}"):
+        resolve_recipes(definitions, recipes, state)
+
+    recipes["wrapper"]["nodes"][0]["parameters"]["caption"] = "嵌套"
+    recipes["alt"]["overrides"].append({"node_id": "title", "property": "text", "value": "A\nB"})
+    with pytest.raises(ProjectError, match=f"title.*{reason}.*单行"):
+        resolve_recipes(definitions, recipes, state)
+
+
+def test_fixed_width_text_outside_baseline_accepts_explicit_line_breaks(button_inputs):
+    controls = resolve_recipes(*button_inputs)
+    preview = control_preview(controls, "button", {"caption": "A\nB"})
+    assert preview["nodes"][1]["text"] == "A\nB"
+
+
+def test_nested_image_override_checks_format_and_registration(button_inputs):
+    definitions, recipes, state = button_inputs
+    definitions["button"]["parameters"]["graphic"] = {
+        "slot_id": "background", "property": "asset_id", "value_type": "asset_id", "required": False, "description": "",
+    }
+    controls = resolve_recipes(definitions, recipes, state)
+    for invalid in (42, "bad/id"):
+        with pytest.raises(ProjectError, match="button.*graphic.*标识"):
+            control_preview(controls, "button", {"caption": "A", "graphic": invalid})
+    recipes["wrapper"]["nodes"][0]["parameters"]["graphic"] = "missing"
+    with pytest.raises(ProjectError, match="wrapper.*inner.*bg.*未登记的图像 missing"):
+        resolve_recipes(definitions, recipes, state)
+
+
+def test_reuse_effective_catalog_when_resolving_recipes(button_inputs, monkeypatch):
+    definitions, recipes, state = button_inputs
+    expected = resolve_recipes(definitions, recipes, state)
+    effective = unity_recipes.validate_catalog(definitions, state)
+    monkeypatch.setattr(unity_recipes, "validate_catalog", lambda *_: pytest.fail("不应重复校验已解析的目录"))
+    assert resolve_recipes({}, {}, state, effective={}) == {}
+    assert resolve_recipes(definitions, recipes, state, effective=effective) == expected
+
+
+def test_extraction_resolves_only_new_control_with_existing_nested_dependencies(button_inputs, monkeypatch):
+    definitions, recipes, state = button_inputs
+    state["unity_controls"] = resolve_recipes(definitions, recipes, state)
+    before = deepcopy(state["unity_controls"])
+    child = node("control", "content", control_id="wrapper", parameters={})
+    layout = {"nodes": [node("group", "card", layout={"direction": "absolute"}, children=[child])]}
+    definitions["new"], recipes["new"] = extract_group(layout, "card", "new", {}, controls=state["unity_controls"])
+    effective = unity_recipes.validate_catalog(definitions, state)
+    expected = resolve_recipes(definitions, recipes, state)["new"]
+    monkeypatch.setattr(unity_recipes, "validate_catalog", lambda *_: pytest.fail("目录已校验"))
+    monkeypatch.setattr(unity_recipes, "parse_recipe", lambda *_: pytest.fail("制作定义已校验"))
+    monkeypatch.setattr(unity_recipes, "control_preview", lambda *_: pytest.fail("不需生成嵌套控件预览"))
+    actual = unity_recipes.resolve_extracted_control("new", recipes["new"], effective, state)
+    assert actual == expected
+    assert set(actual["dependencies"]) == {"new", "wrapper", "alt", "button"}
+    actual["nodes"][0]["parameters"]["extra"] = "test"
+    assert recipes["new"]["nodes"][0]["parameters"] == {}
+    assert state["unity_controls"] == before

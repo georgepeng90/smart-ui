@@ -3,11 +3,14 @@
 import json
 import os
 import shutil
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 import pytest
 
+from smartui_mcp import unity, unity_contract, unity_recipes
 from smartui_mcp.projects import ProjectError, ProjectStore, _sha
 from smartui_mcp.layout import ProjectLayout
 from smartui_mcp.unity import DOCUMENT, REGISTRY, UnityStore
@@ -67,6 +70,46 @@ def button_state_edit(builder, root):
     recipe = context["construction"]["recipes"]["button"]
     recipe["button"]["states"] = {"pressed": "button"}
     return context, public, recipe
+
+
+def test_new_control_and_its_recipe_each_parse_once(exported_project):
+    store, context = exported_project
+    root = context["project_root"]
+    builder = UnityBuildStore(UnityStore(store))
+    recipe = {"kind": "base", "width": 18, "height": 12, "nodes": [image_node("bg", x=0, y=0)],
+              "slots": {}, "button": None}
+    model = unity_contract.ControlDefinition
+    with (patch.object(model, "model_validate", wraps=model.model_validate) as public,
+          patch.object(unity_recipes, "parse_recipe", wraps=unity_recipes.parse_recipe) as drawing):
+        saved = builder.define_recipe(root, None, "tile", recipe, definition())
+        public.assert_called_once()
+        drawing.assert_called_once()
+    assert saved["construction"]["recipes"]["tile"] == recipe
+    with (patch.object(model, "model_validate", wraps=model.model_validate) as public,
+          patch.object(unity_recipes, "parse_recipe", wraps=unity_recipes.parse_recipe) as drawing):
+        builder.unity.define_control(root, saved["registry_revision"], "other", definition())
+        assert public.call_count == 2
+        drawing.assert_called_once()
+
+
+def test_update_reuses_unaffected_controls_and_rechecks_inherited_nodes(exported_project):
+    store, context = exported_project
+    root = context["project_root"]
+    builder = UnityBuildStore(UnityStore(store))
+    recipe = {"kind": "base", "width": 18, "height": 12, "nodes": [image_node("bg", x=0, y=0)],
+              "slots": {}, "button": None}
+    current = builder.define_recipe(root, None, "tile", recipe, definition())
+    variant = {"kind": "variant", "overrides": [{"node_id": "bg", "property": "asset_id", "value": "button"}]}
+    current = builder.define_recipe(root, current["revision"], "alt", variant,
+                                    definition(base_control_id="tile"), current["registry_revision"])
+    with patch.object(unity_recipes, "_check_interface", wraps=unity_recipes._check_interface) as checked:
+        current = builder.define_recipe(root, current["revision"], "other", recipe,
+                                        definition(), current["registry_revision"])
+        assert sorted(call.args[0] for call in checked.call_args_list) == ["alt", "other", "tile"]
+    renamed = recipe | {"nodes": [image_node("renamed", x=0, y=0)]}
+    with pytest.raises(ProjectError, match="变体 alt 无法覆盖节点 bg"):
+        builder.define_recipe(root, current["revision"], "tile", renamed)
+    assert builder.context(root)["revision"] == current["revision"]
 
 
 def test_resized_page_passes_public_limits_and_preserves_the_design_rect(builder_project):
@@ -139,6 +182,29 @@ def builder_project(exported_project):
     builder = UnityBuildStore(UnityStore(store), cli)
     builder.configure(root, None, {"fonts": {}})
     return root, store, builder, cli
+
+
+@contextmanager
+def catalog_validations():
+    with patch.object(unity_contract, "resolve_catalog", wraps=unity_contract.resolve_catalog) as validate:
+        yield validate
+
+
+@contextmanager
+def expect_single_catalog_read(root):
+    layout = ProjectLayout(root)
+    reads = {layout.persistent(name): 0 for name in (REGISTRY, CONSTRUCTION)}
+    read_bytes = Path.read_bytes
+
+    def read(path):
+        if path in reads:
+            reads[path] += 1
+        return read_bytes(path)
+
+    with patch.object(Path, "read_bytes", read), catalog_validations() as validate:
+        yield
+    assert all(count == 1 for count in reads.values()), reads
+    validate.assert_called_once()
 
 
 def prepare(builder, root, control_ids, page_ids=(), operation="apply"):
@@ -262,8 +328,10 @@ def test_updates_public_button_states_and_recipe_together(builder_project):
     with pytest.raises(ProjectError, match="公开状态一致"):
         builder.unity.define_control(root, context["registry_revision"], "button", public)
 
-    updated = builder.define_recipe(root, context["revision"], "button", recipe,
-                                    definition=public, expected_registry_revision=context["registry_revision"])
+    with catalog_validations() as validate:
+        updated = builder.define_recipe(root, context["revision"], "button", recipe,
+                                        definition=public, expected_registry_revision=context["registry_revision"])
+    assert [call.args[0]["button"]["states"] for call in validate.call_args_list] == [{}, public["states"]]
     current = builder.context(root)
     assert updated["revision"] == current["revision"] != context["revision"]
     assert updated["registry_revision"] == current["registry_revision"] != context["registry_revision"]
@@ -306,9 +374,15 @@ def test_applies_and_registers_verified_control_once(builder_project):
     root, _, builder, cli = builder_project
     define_image(builder, root, "button")
     prepared = prepare(builder, root, ["button"])
-    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
 
-    result = builder.execute(root, prepared["request_id"])
+    def apply(_, path):
+        validate.assert_called_once()
+        write_result(path, prepared_result(path, ["created"]))
+
+    cli.callback = apply
+    with catalog_validations() as validate:
+        result = builder.execute(root, prepared["request_id"])
+    assert validate.call_count == 2
     assert result["status"] == "completed"
     record = builder.unity.context(root)["controls"]["button"]
     assert record["file_status"] == "file_checked"
@@ -607,8 +681,6 @@ def test_prepare_checks_only_used_exports_and_reads_component_snapshots_once(bui
 
 
 def test_only_target_dependencies_are_checked_when_planning_and_registering(builder_project, monkeypatch):
-    from smartui_mcp import unity
-
     root, store, builder, cli = builder_project
     for key, guid in (("button", BUTTON_GUID), ("other", "b" * 32)):
         define_image(builder, root, key)
@@ -751,7 +823,10 @@ def test_required_business_binding_checked_before_page_request(builder_project):
     save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)])
     with pytest.raises(ProjectError, match="screen/start/click 缺少必需业务绑定"):
         prepare(builder, root, [], ["screen"], "plan")
-    bindings = builder.set_bindings(root, builder.context(root)["revision"], "screen", {"start": {"click": "menu.start"}})
+    revision = builder.context(root)["revision"]
+    with catalog_validations() as validate:
+        bindings = builder.set_bindings(root, revision, "screen", {"start": {"click": "menu.start"}})
+    validate.assert_called_once()
     assert bindings["construction"]["bindings"]["screen"]["start"]["click"] == "menu.start"
     assert cli.calls == []
 
@@ -857,7 +932,9 @@ def test_generated_dependency_must_apply_current_recipe_before_page_prepare(buil
     save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)],
          unity_adaptation={"start": adaptation})
     store.update_ui_settings(root, store.context(root)["revision"], {"reference_size": {"width": 64, "height": 48}})
-    planned = prepare(builder, root, [], ["screen"], "plan")
+    revision = builder.context(root)["revision"]
+    with expect_single_catalog_read(root):
+        planned = builder.prepare(root, revision, [], ["screen"], "plan")
     assert planned["reference_size_checks"]["screen"]["status"] == "match"
     page_before = planned["request"]["targets"][0]
     assert page_before["path"] == "Assets/SmartUI/Pages/screen.prefab"
@@ -867,7 +944,9 @@ def test_generated_dependency_must_apply_current_recipe_before_page_prepare(buil
     construction = builder.context(root)
     recipe = construction["construction"]["recipes"]["button"]
     recipe["nodes"][0].update(x=1, width=17)
-    builder.define_recipe(root, construction["revision"], "button", recipe)
+    with catalog_validations() as validate:
+        builder.define_recipe(root, construction["revision"], "button", recipe)
+    validate.assert_called_once()
     with pytest.raises(ProjectError, match="请先构建依赖控件 button.*构建基线不一致"):
         prepare(builder, root, [], ["screen"], "plan")
 

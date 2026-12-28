@@ -18,7 +18,7 @@ from test_compositions import text_node
 from test_page_layouts import exported_project, image_node, label, project_font, save, typography_project, typography_spec
 from test_review_workflow import project, record_sample_run
 from test_unity import persistent_files
-from test_unity_builds import FakeCli, define_image
+from test_unity_builds import FakeCli, define_image, expect_single_catalog_read
 from test_unity_recipes import definition, slot
 
 
@@ -170,7 +170,8 @@ def test_save_control_alone_then_replace_only_selected_groups_across_pages(scree
     monkeypatch.setattr(control_editing, "resolve_definition", resolve)
     monkeypatch.setattr(page_layouts, "verify_image_record", verify)
     monkeypatch.setattr(page_layouts, "expand_preview_controls", expand)
-    plan = editor.replace(**versions, control_id="tile", targets=targets)
+    with expect_single_catalog_read(root):
+        plan = editor.replace(**versions, control_id="tile", targets=targets)
     assert resolve.call_count == expand.call_count == 4
     assert len({call.kwargs["preview"] for call in resolve.call_args_list}) == 1
     assert sorted(call.args[0]["id"] for call in verify.call_args_list) == ["alt", "button"]

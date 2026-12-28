@@ -18,8 +18,8 @@ from test_export_workflow import export_item
 from test_page_layouts import image_node, label, project_font, save, typography_spec
 from test_review_workflow import record_sample_run
 from test_unity import BUTTON_GUID, BUTTON_PATH, WRAPPER_GUID, WRAPPER_PATH, write_prefab
-from test_unity_builds import (builder_project, define_image, exported_project, prepare, prepared_result,
-                               project, write_result)
+from test_unity_builds import (builder_project, define_image, expect_single_catalog_read, exported_project,
+                               prepare, prepared_result, project, write_result)
 from test_unity_recipes import definition, recipe, slot
 
 
@@ -33,12 +33,12 @@ def test_mixed_targets_are_checked_individually_under_one_lock_without_publicati
     save(store, saved, [image_node()], layout_id="button")
     versions = builder.context(root)
     before = snapshot(root)
-    with (patch.object(builder, "_read", wraps=builder._read) as read,
+    with (expect_single_catalog_read(root),
           patch.object(store, "_lock", wraps=store._lock) as lock,
           patch.object(builder, "_ensure_idle", wraps=builder._ensure_idle) as idle,
           patch.object(delivery, "collect_issues", wraps=delivery.collect_issues) as diagnose):
         report = check_delivery(builder, root, ["absent", "draft", "button"], ["screen", "missing", "button"])
-    assert read.call_count == lock.call_count == idle.call_count == 1
+    assert lock.call_count == idle.call_count == 1
     assert diagnose.call_count == 1 and diagnose.call_args.args[-2:] == ([], ["screen"])
     for field in ("revision", "source_revision", "registry_revision"):
         assert report[field] == versions[field]
@@ -209,7 +209,8 @@ def test_external_references_check_files_and_dependencies_without_generating_pre
     write_prefab(Path(root), WRAPPER_PATH, WRAPPER_GUID, nested_guid=BUTTON_GUID)
     unity.register_prefab(root, saved["registry_revision"], "wrapper", WRAPPER_PATH, WRAPPER_GUID, {})
     before = snapshot(root)
-    with patch.object(builder, "_request", side_effect=AssertionError("外部引用不能作为生成目标")):
+    with (expect_single_catalog_read(root),
+          patch.object(builder, "_request", side_effect=AssertionError("外部引用不能作为生成目标"))):
         controls = check_delivery(builder, root, ["part", "wrapper"], [])["controls"]
     assert controls["part"]["unity_status"] == "registered_only"
     assert controls["part"]["preview_status"] == "blocked"

@@ -16,8 +16,7 @@ from .page_layouts import (image_geometry, iter_layout_nodes, iter_page_preview_
 from .production_design import require_preserved_design_bases
 from .projects import ProjectError, _identifier, _sha, _text, spec_sha256
 from .references import _temporary_directory
-from .unity import layout_usage_artifacts
-from .unity_builds import read_construction
+from .unity import UnityStore
 
 
 def _check_batch(store, state, collection, items, replace_ids):
@@ -142,8 +141,8 @@ def _prepare_layouts(state, layouts, replace_ids):
     return result, replaced, changed
 
 
-def _check_references(project, state, replaced):
-    construction = None
+def _check_references(snapshot, replaced):
+    state = snapshot.source
     changes = []
     for key, before in replaced.items():
         after = state["layouts"][key]["definition"]
@@ -154,9 +153,7 @@ def _check_references(project, state, replaced):
             node_id = node["id"]
             new = current.get(node_id)
             if node["kind"] == "control" and (new is None or node["control_id"] != new.get("control_id")):
-                if construction is None:
-                    construction, _ = read_construction(project.root, layout=project)
-                if node_id in construction["bindings"].get(key, {}):
+                if node_id in snapshot.construction["bindings"].get(key, {}):
                     raise ProjectError(f"页面 {key} 的实例 {node_id} 仍有业务绑定，请先通过 project_set_unity_bindings 调整")
             if canvas_changed or new is None or any(node.get(k) != new.get(k) for k in ("kind", "width", "height")):
                 invalidated.add(node_id)
@@ -253,7 +250,9 @@ def import_design(store, project_root, expected_revision, layouts, images=None, 
     if not project.project_file.is_file():
         raise ProjectError(f"找不到 SmartUI 项目文件：{root}")
     with store._lock(root):
-        state, revision = store._read(root)
+        unity = UnityStore(store)
+        snapshot = unity._read(root, require_catalog=False)
+        state, revision = snapshot.source, snapshot.source_revision
         store._revision(root, expected_revision, revision)
         replace_pages, new_pages = _check_batch(store, state, "layouts", layouts, replace_layout_ids)
         replace_images, new_images = _check_batch(store, state, "images", images, replace_image_ids)
@@ -263,7 +262,7 @@ def import_design(store, project_root, expected_revision, layouts, images=None, 
         image_results, sources, geometry_changes = _prepare_images(project, state, images, replace_images)
         layout_results, replaced, affected = _prepare_layouts(state, layouts, replace_pages)
         if replaced:
-            _check_references(project, state, replaced)
+            _check_references(snapshot, replaced)
         stale = _preflight(store, root, state, layout_results, sources, geometry_changes, affected)
         # 本地文件内容独立于项目版本。将本批输入和读取到的原件摘要一并交给调用方核对。
         plan_sha256 = spec_sha256({"revision": revision, "layouts": layouts, "images": images,
@@ -277,7 +276,7 @@ def import_design(store, project_root, expected_revision, layouts, images=None, 
                                         for group in (layout_results, image_results) for item in group.values()):
             artifacts = _artifacts(state, sources)
             previous = replaced | {key: None for key, item in layout_results.items() if item["status"] == "create"}
-            artifacts.update(layout_usage_artifacts(store, root, state, previous))
+            artifacts.update(unity.layout_usage_artifacts(snapshot, previous))
             revision = store._write(
                 root, state, artifacts=artifacts, revision_only=True,
                 before_publish=lambda: _check_destinations(project, additions, existing))["revision"]

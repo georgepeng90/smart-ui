@@ -5,7 +5,9 @@ from graphlib import CycleError, TopologicalSorter
 
 from .component_usage import resolve_usage
 from .layout_constraints import arrange_definition, control_size_matches, control_size_range
-from .page_layouts import _apply_component_padding, expand_preview_controls, iter_layout_nodes, validate_definition
+from .page_layouts import (
+    _apply_component_padding, _validate_text_lines, expand_preview_controls, iter_layout_nodes, validate_definition,
+)
 from .projects import ProjectError, _identifier, spec_sha256
 from .unity_contract import validate_catalog
 
@@ -117,7 +119,7 @@ def parse_recipe(value):
     required = {"kind", "width", "height", "nodes", "slots", "button"}
     _fields(value, required | (value.keys() & _LAYOUT_FIELDS), "控件制作定义")
     _validate_nodes(value)
-    if "root" in _node_index(value["nodes"]):
+    if any(node["id"] == "root" for node in iter_layout_nodes(value["nodes"])):
         raise ProjectError("控件内部节点不得使用保留的 root ID")
     if not isinstance(value["slots"], dict):
         raise ProjectError("控件 slots 必须是按槽位 ID 组织的对象")
@@ -193,18 +195,28 @@ def _check_sources(nodes, images, styles, label):
             raise ProjectError(f"{label} 的节点 {node['id']} 引用了未登记的文字样式 {node['text_style_id']}")
 
 
-def resolve_recipes(definitions, recipes, state):
+def resolve_recipes(definitions, recipes, state, *, effective=None):
     """解析公开控件目录与制作定义，返回具有制作定义的控件。"""
-    effective = validate_catalog(definitions, state)
+    if effective is None:
+        effective = validate_catalog(definitions, state)
     if not isinstance(recipes, dict):
         raise ProjectError("控件制作定义必须是按控件 ID 组织的对象")
-    parsed, graph = {}, TopologicalSorter()
+    parsed = {}
     for control_id, recipe in recipes.items():
         if control_id not in effective:
             raise ProjectError(f"制作定义引用了未登记的控件 {control_id}")
         parsed[control_id] = parse_recipe(recipe)
+    resolved = {}
+    _resolve_into(resolved, definitions, parsed, state, effective)
+    return resolved
 
+
+def _resolve_into(resolved, definitions, parsed, state, effective):
+    """按依赖顺序补齐本次尚未解析的控件。"""
+    graph = TopologicalSorter()
     for control_id, recipe in parsed.items():
+        if control_id in resolved:
+            continue
         definition = effective[control_id]
         base_id = definition["base_control_id"]
         if (recipe["kind"] == "variant") != (base_id is not None):
@@ -216,63 +228,84 @@ def resolve_recipes(definitions, recipes, state):
         dependencies = {base_id} if base_id is not None else {
             node["control_id"] for node in iter_layout_nodes(recipe["nodes"]) if node["kind"] == "control"
         }
+        pending = []
         for dependency in sorted(dependencies):
             if dependency not in parsed:
                 raise ProjectError(f"控件 {control_id} 依赖的控件 {dependency} 缺少制作定义")
-        graph.add(control_id, *sorted(dependencies))
+            if dependency not in resolved:
+                pending.append(dependency)
+        graph.add(control_id, *pending)
     try:
         order = list(graph.static_order())
     except CycleError as error:
         raise ProjectError(f"控件制作定义形成循环：{' -> '.join(error.args[1])}") from error
 
+    for control_id in order:
+        resolved[control_id] = _resolve_recipe(control_id, parsed[control_id], effective[control_id], resolved, state)
+
+
+def resolve_extracted_control(control_id, recipe, effective, state):
+    """只解析从页面提取且已校验结构的新基础控件，沿用同次读取的目录和嵌套控件。"""
+    return _resolve_recipe(control_id, recipe, effective[control_id], state["unity_controls"], state)
+
+
+def _resolve_recipe(control_id, recipe, definition, resolved, state):
     images = state["images"]
     styles = state["typography"]["styles"] if state["typography"] is not None else {}
-    resolved = {}
-    for control_id in order:
-        recipe, definition = parsed[control_id], effective[control_id]
-        base_id = definition["base_control_id"]
-        source = resolved[base_id] if base_id is not None else recipe
-        item = {field: deepcopy(source[field]) for field in ("width", "height", "nodes", "slots", "button")}
-        item.update({key: deepcopy(source[key]) for key in source.keys() & _LAYOUT_FIELDS})
-        # 参数说明保留在公开目录，预览、构建和依赖摘要共用实际绑定字段。
-        item["parameters"] = {
-            key: {field: value for field, value in parameter.items() if field != "description"}
-            for key, parameter in definition["parameters"].items()
-        }
-        nodes = _node_index(item["nodes"])
-        if base_id is not None:
-            if definition["parameters"].keys() != source["parameters"].keys():
-                raise ProjectError(f"变体 {control_id} 不得增加公开参数")
-            for override in recipe["overrides"]:
-                node_id, property_name = override["node_id"], override["property"]
-                if nodes.get(node_id, {}).get("kind") != _PROPERTIES[property_name]:
-                    raise ProjectError(f"变体 {control_id} 无法覆盖节点 {node_id} 的 {property_name}")
-                nodes[node_id][property_name] = override["value"]
-            _validate_nodes(item)
+    base_id = definition["base_control_id"]
+    source = resolved[base_id] if base_id is not None else recipe
+    item = {field: deepcopy(source[field]) for field in ("width", "height", "nodes", "slots", "button")}
+    item.update({key: deepcopy(source[key]) for key in source.keys() & _LAYOUT_FIELDS})
+    # 参数说明保留在公开目录，预览、构建和依赖摘要共用实际绑定字段。
+    item["parameters"] = {
+        key: {field: value for field, value in parameter.items() if field != "description"}
+        for key, parameter in definition["parameters"].items()
+    }
+    nodes = _node_index(item["nodes"])
+    if base_id is not None:
+        if definition["parameters"].keys() != source["parameters"].keys():
+            raise ProjectError(f"变体 {control_id} 不得增加公开参数")
+        for override in recipe["overrides"]:
+            node_id, property_name = override["node_id"], override["property"]
+            if nodes.get(node_id, {}).get("kind") != _PROPERTIES[property_name]:
+                raise ProjectError(f"变体 {control_id} 无法覆盖节点 {node_id} 的 {property_name}")
+            nodes[node_id][property_name] = override["value"]
+        _validate_nodes(item)
 
-        item["layout"] = definition["layout"]
-        if not control_size_matches(item["layout"], item["width"], item["height"]):
-            raise ProjectError(f"控件 {control_id} 的制作尺寸 {item['width']}×{item['height']} "
-                               f"超出公开布局范围（{control_size_range(item['layout'])}）")
-        _check_interface(control_id, definition, item, nodes)
-        _check_sources(nodes.values(), images, styles, f"控件 {control_id}")
+    item["layout"] = dict(definition["layout"])
+    if not control_size_matches(item["layout"], item["width"], item["height"]):
+        raise ProjectError(f"控件 {control_id} 的制作尺寸 {item['width']}×{item['height']} "
+                           f"超出公开布局范围（{control_size_range(item['layout'])}）")
+    _check_interface(control_id, definition, item, nodes)
+    _check_sources(nodes.values(), images, styles, f"控件 {control_id}")
 
-        nested = [node for node in nodes.values() if node["kind"] == "control"]
-        nested_ids = {node["control_id"] for node in nested}
-        if recipe["kind"] != "external" and nested_ids != set(definition["dependencies"]):
-            raise ProjectError(f"控件 {control_id} 的嵌套节点与公开 dependencies 不一致")
-        dependencies = dict(source["dependencies"]) if base_id is not None else {}
+    nested = [node for node in nodes.values() if node["kind"] == "control"]
+    nested_ids = {node["control_id"] for node in nested}
+    if recipe["kind"] != "external" and nested_ids != set(definition["dependencies"]):
+        raise ProjectError(f"控件 {control_id} 的嵌套节点与公开 dependencies 不一致")
+    # 变体只能覆盖文字、图像及文字样式，嵌套实例及其参数已经在基础控件中校验。
+    if base_id is not None:
+        dependencies = dict(source["dependencies"])
+    else:
+        dependencies = {}
         for node in nested:
-            preview = control_preview(resolved, node["control_id"], node["parameters"])
-            _check_sources(iter_layout_nodes(preview["nodes"]), images, styles, f"控件 {control_id} 的嵌套节点 {node['id']}")
-            dependencies.update(preview["dependencies"])
-        semantic = {**item, "kind": recipe["kind"], "base_control_id": base_id}
-        if base_id is not None:
-            semantic["overrides"] = sorted(recipe["overrides"], key=lambda change: (change["node_id"], change["property"]))
-        dependencies[control_id] = spec_sha256(semantic)
-        item["dependencies"] = dependencies
-        resolved[control_id] = item
-    return resolved
+            child_id = node["control_id"]
+            child = resolved[child_id]
+            label = f"控件 {control_id} 的嵌套节点 {node['id']}"
+            try:
+                overrides = _instance_overrides(child, child_id, node["parameters"])
+            except ProjectError as error:
+                raise ProjectError(f"{label}：{error}") from error
+            for target_id, (field, value) in overrides.items():
+                if field == "asset_id" and value not in images:
+                    raise ProjectError(f"{label} 的节点 {target_id} 引用了未登记的图像 {value}")
+            dependencies.update(child["dependencies"])
+    semantic = {**item, "kind": recipe["kind"], "base_control_id": base_id}
+    if base_id is not None:
+        semantic["overrides"] = sorted(recipe["overrides"], key=lambda change: (change["node_id"], change["property"]))
+    dependencies[control_id] = spec_sha256(semantic)
+    item["dependencies"] = dependencies
+    return item
 
 
 def _check_control_layout(state, item):
@@ -290,14 +323,17 @@ def _check_control_layout(state, item):
             resolve_usage(state, group["component_id"], group["box"])
 
 
-def validate_control_update(state, registry, recipes, control_id):
+def validate_control_update(snapshot, control_id):
     """校验本控件的布局和受影响的引用。已有页面尺寸和文件在页面保存、构建时核对。"""
-    definitions = {key: item["definition"] for key, item in registry["controls"].items()}
-    controls = resolve_recipes(definitions, recipes, state)
-    state["unity_controls"] = controls
-    affected = {key for key, item in controls.items() if control_id in item["dependencies"]}
-    if not affected:
+    state = snapshot.source
+    recipes = snapshot.construction["recipes"]
+    if control_id not in recipes:
         return
+    # 每次只写一个控件。原依赖摘要包含控件自身、继承链和嵌套控件，可直接找出需要重新解析的控件。
+    controls = {key: item for key, item in state["unity_controls"].items() if control_id not in item["dependencies"]}
+    affected = recipes.keys() - controls.keys()
+    _resolve_into(controls, snapshot.definitions, recipes, state, snapshot.effective)
+    state["unity_controls"] = controls
     try:
         _check_control_layout(state, controls[control_id])
     except ValueError as error:
@@ -312,23 +348,32 @@ def validate_control_update(state, registry, recipes, control_id):
             raise ProjectError(f"控件修改使页面 {key} 无效：{error}") from error
 
 
-def control_preview(controls, control_id, parameters, *, button_state=None):
-    """应用实例参数和预览状态，保留内部控件引用供调用者展开。"""
-    if control_id not in controls:
-        raise ProjectError(f"控件 {control_id} 缺少制作定义")
+def _check_multiline(nodes, parent_align, multiline):
+    for node in nodes:
+        if node["kind"] == "group":
+            _check_multiline(node["children"], node["layout"].get("align"), multiline)
+        elif node["id"] in multiline:
+            text, label = multiline[node["id"]]
+            _validate_text_lines(node, parent_align, text, label)
+
+
+def _instance_overrides(item, control_id, parameters, button_state=None):
+    """只校验实例提供的值。槽位映射及目标节点的类型已在解析制作定义时核对。"""
     if not isinstance(parameters, dict):
         raise ProjectError(f"控件 {control_id} 的实例参数必须是对象")
-    item = controls[control_id]
-    nodes = deepcopy(item["nodes"])
-    index = _node_index(nodes)
+    overrides = {}
+    multiline = {}
     for parameter_id, value in parameters.items():
         if parameter_id not in item["parameters"]:
             raise ProjectError(f"控件 {control_id} 未公开参数 {parameter_id}")
         parameter = item["parameters"][parameter_id]
         property_name = parameter["property"]
-        _value(value, property_name, f"控件 {control_id} 的参数 {parameter_id}")
-        target = item["slots"][parameter["slot_id"]]
-        index[target["node_id"]][property_name] = value
+        label = f"控件 {control_id} 的参数 {parameter_id}"
+        _value(value, property_name, label)
+        node_id = item["slots"][parameter["slot_id"]]["node_id"]
+        overrides[node_id] = (property_name, value)
+        if property_name == "text" and "\n" in value:
+            multiline[node_id] = (value, f"{label} 对应节点 {node_id}")
     for parameter_id, parameter in item["parameters"].items():
         if parameter["required"] and parameter_id not in parameters:
             raise ProjectError(f"控件 {control_id} 缺少必需参数 {parameter_id}")
@@ -339,11 +384,32 @@ def control_preview(controls, control_id, parameters, *, button_state=None):
         if button_state != "normal":
             if not isinstance(button_state, str) or button_state not in button["states"]:
                 raise ProjectError(f"控件 {control_id} 未声明按钮状态 {button_state!r} 的图像")
-            index[button["target_graphic"]]["asset_id"] = button["states"][button_state]
+            overrides[button["target_graphic"]] = ("asset_id", button["states"][button_state])
+    if multiline:
+        try:
+            _check_multiline(item["nodes"], item.get("root_layout", {}).get("align"), multiline)
+        except ValueError as error:
+            raise ProjectError(str(error)) from error
+    return overrides
+
+
+def control_preview(controls, control_id, parameters, *, button_state=None):
+    """应用实例参数和预览状态，保留内部控件引用供调用者展开。"""
+    if control_id not in controls:
+        raise ProjectError(f"控件 {control_id} 缺少制作定义")
+    item = controls[control_id]
+    overrides = _instance_overrides(item, control_id, parameters, button_state)
+    nodes = deepcopy(item["nodes"])
+    if overrides:
+        for node in iter_layout_nodes(nodes):
+            if node["id"] in overrides:
+                field, value = overrides.pop(node["id"])
+                node[field] = value
+                if not overrides:
+                    break
     preview = {"width": item["width"], "height": item["height"], "nodes": nodes,
                "layout": dict(item["layout"]), "dependencies": dict(item["dependencies"])}
     preview.update({key: deepcopy(item[key]) for key in item.keys() & _LAYOUT_FIELDS})
-    _validate_nodes(preview)
     # 直接子组的 canvas 指控件自身。嵌入页面后要使用控件局部坐标。
     for node in nodes:
         if node.get("region") == "canvas":

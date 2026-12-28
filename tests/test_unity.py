@@ -203,6 +203,28 @@ def test_prefab_registration_reports_file_guid_and_object_errors(project, fault,
     assert persistent_files(root) == before
 
 
+def test_registration_and_handoff_check_slot_sources_once_each(project, monkeypatch):
+    root, _, store = project
+    write_prefab(root, BUTTON_PATH, BUTTON_GUID)
+    draft = store.define_control(str(root), None, "button", button_definition())
+    checked = []
+    resolve = UnityStore._slot_sources
+
+    def track(registry, effective, control_id, local):
+        checked.append(control_id)
+        return resolve(registry, effective, control_id, local)
+
+    monkeypatch.setattr(UnityStore, "_slot_sources", staticmethod(track))
+    saved = store.register_prefab(str(root), draft["revision"], "button", BUTTON_PATH, BUTTON_GUID, {"label": 700})
+    assert saved["controls"]["button"]["file_status"] == "file_checked"
+    assert checked == ["button"]
+    checked.clear()
+    store.prepare_handoff(str(root), saved["revision"], "menu", handoff_request())
+    assert checked == ["button"]
+    write_prefab(root, BUTTON_PATH, BUTTON_GUID, name="Modified")
+    assert store.context(str(root))["controls"]["button"]["file_status"] == "invalid"
+
+
 def test_document_distinguishes_variants_nested_controls_and_handoff_uses(project, registered_button):
     root, _, store = project
     variant = button_definition() | {"name": "按钮变体", "base_control_id": "button", "slots": {}, "parameters": {}}

@@ -40,6 +40,15 @@ def iter_layout_nodes(nodes):
             yield from iter_layout_nodes(node["children"])
 
 
+def _validate_text_lines(node, parent_align, text, label):
+    if not node["wrap"] and "\n" not in text:
+        return
+    if parent_align == "baseline":
+        raise ValueError(f"{label} 所在的基线分组只接受不换行的单行文字")
+    if node["width"] == "content":
+        raise ValueError(f"{label}.width 使用 content 时只接受不换行的单行文字")
+
+
 def validate_definition(width, height, background, nodes, safe_area=None, checks=None, unity_adaptation=None):
     """校验页面结构与节点字段，保留文案和布局信息。"""
     _integer(width, "width", 1)
@@ -115,8 +124,7 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
             if (not isinstance(offset, dict) or offset.keys() != {"x", "y"}
                     or any(type(value) is not int for value in offset.values())):
                 raise ValueError(f"{label}.visual_offset 必须包含整数像素 x、y")
-        if parent_align == "baseline" and (kind != "text" or node["wrap"] is not False
-                                          or not isinstance(node["text"], str) or "\n" in node["text"]):
+        if parent_align == "baseline" and kind != "text":
             raise ValueError(f"{label} 所在的基线分组只接受不换行的单行文字")
         if kind == "image":
             _identifier(node["asset_id"], f"{label}.asset_id")
@@ -144,8 +152,7 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
                     raise ValueError(f"{label}.width 使用 content 时不能将 overflow 设为 shrink")
             elif "min_font_size" in node:
                 raise ValueError(f"{label}.min_font_size 只适用于 overflow: shrink")
-            if node["width"] == "content" and (node["wrap"] or "\n" in node["text"]):
-                raise ValueError(f"{label}.width 使用 content 时只接受不换行的单行文字")
+            _validate_text_lines(node, parent_align, node["text"], label)
             if "max_lines" in node:
                 _integer(node["max_lines"], f"{label}.max_lines", 1)
         else:

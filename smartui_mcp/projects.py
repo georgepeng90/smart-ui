@@ -301,10 +301,14 @@ class ProjectStore:
         """保存当前文字规范，拒绝悬空引用；只使使用变化样式的页面构建过期。"""
         from .page_layouts import iter_layout_nodes, iter_page_preview_nodes
         from .typography import resolve_style, validate_font, validate_typography
-        from .unity import REGISTRY, UnityStore
+        from .unity import UnityStore
 
         root = self._root(project_root)
-        def change(state):
+        with self._lock(root):
+            unity = UnityStore(self)
+            snapshot = unity._read(root, require_catalog=False)
+            state = snapshot.source
+            self._revision(root, expected_revision, snapshot.source_revision)
             current = validate_typography(typography, root, state["references"])
             for layout_id, page in state["layouts"].items():
                 for node in iter_page_preview_nodes(state, page["definition"]["nodes"]):
@@ -324,14 +328,13 @@ class ProjectStore:
                         if node["kind"] == "text" and node["text_style_id"] in removed:
                             raise ProjectError(f"不能移除文字样式 {node['text_style_id']}："
                                                f"Unity 控件 {control_id} 的节点 {node['id']} 仍在引用")
-            if removed and ProjectLayout(root, state["paths"]).persistent(REGISTRY).exists():
-                _, _, registry, _ = UnityStore(self)._read(root)
-                for control_id, record in sorted(registry["controls"].items()):
+                unity.load_catalog(snapshot)
+                for control_id, record in sorted(snapshot.registry["controls"].items()):
                     for style_id in record["definition"]["text_style_ids"]:
                         if style_id in removed:
                             raise ProjectError(f"不能移除文字样式 {style_id}：Unity 控件 {control_id} 仍在引用")
             state["typography"] = current
-        return self._update(project_root, expected_revision, change)
+            return self._write(root, state)
 
     def define_component(self, project_root: str, expected_revision: str,
                          component_id: str, name: str, spec: dict) -> dict:
@@ -751,14 +754,16 @@ class ProjectStore:
     def save_layout(self, project_root, expected_revision, layout_id, name, width, height, background, nodes,
                     safe_area=None, checks=None, unity_adaptation=None):
         from .page_layouts import validate_definition, resolve_definition
-        from .unity import layout_usage_artifacts
+        from .unity import UnityStore
 
         _identifier(layout_id, "layout_id")
         _text(name, "name")
         root = self._root(project_root)
         with self._lock(root):
-            state, revision = self._read(root)
-            self._revision(root, expected_revision, revision)
+            unity = UnityStore(self)
+            snapshot = unity._read(root, require_catalog=False)
+            state = snapshot.source
+            self._revision(root, expected_revision, snapshot.source_revision)
             self._check_id_collision(state["layouts"], layout_id, "layout_id")
             definition = validate_definition(width, height, background, nodes, safe_area=safe_area,
                                              checks=checks, unity_adaptation=unity_adaptation)
@@ -769,8 +774,7 @@ class ProjectStore:
             if previous and "source" in previous:
                 page["source"] = previous["source"]
             state["layouts"][layout_id] = page
-            artifacts = layout_usage_artifacts(self, root, state,
-                                               {layout_id: previous["definition"] if previous else None})
+            artifacts = unity.layout_usage_artifacts(snapshot, {layout_id: previous["definition"] if previous else None})
             suggestions = self._repetitions.suggestions(root, state, layout_id)
             result = self._write(root, state, artifacts, revision_only=True)
             return {"project_root": str(root), **result, "layout": deepcopy(page), "reuse_suggestions": suggestions}
@@ -1113,7 +1117,13 @@ class ProjectStore:
             path.unlink()
 
     def _read(self, root):
-        layout = ProjectLayout(root)
+        from .unity import UnityStore
+
+        snapshot = UnityStore(self)._read(root, require_catalog=False)
+        return snapshot.source, snapshot.source_revision
+
+    def _read_source(self, layout):
+        root = layout.root
         try:
             state = json.loads(layout.project_file.read_bytes())
             if not isinstance(state, dict) or state.get("schema_version") != 5:
@@ -1179,32 +1189,9 @@ class ProjectStore:
             from .page_builds import validate_build_record
             for record in resolved.get("page_builds", {}).values():
                 validate_build_record(record)
-            resolved["unity_controls"] = self._read_unity_controls(layout, resolved)
             return resolved, spec_sha256(state)
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise ProjectError(f"无法读取项目状态：{root}；{error}") from error
-
-    @staticmethod
-    def _read_unity_controls(layout, state):
-        from .unity import REGISTRY, _fields
-        from .unity_builds import read_construction
-        from .unity_recipes import resolve_recipes
-
-        construction, _ = read_construction(layout.root, layout=layout)
-        recipes = construction["recipes"]
-        if not recipes:
-            return {}
-        registry = json.loads(layout.persistent(REGISTRY).read_bytes())
-        _fields(registry, {"schema_version", "controls", "handoffs", "document_sha256"}, REGISTRY)
-        if type(registry["schema_version"]) is not int or registry["schema_version"] != 1:
-            raise ProjectError(f"{REGISTRY} 只接受 schema_version=1")
-        if not isinstance(registry["controls"], dict):
-            raise ProjectError(f"{REGISTRY}.controls 必须是对象")
-        definitions = {}
-        for control_id, record in registry["controls"].items():
-            _fields(record, {"definition", "prefab"}, f"控件 {control_id}")
-            definitions[control_id] = record["definition"]
-        return resolve_recipes(definitions, recipes, state)
 
     def _update(self, project_root, expected_revision, change):
         root = self._root(project_root)

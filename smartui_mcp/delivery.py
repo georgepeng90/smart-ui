@@ -34,18 +34,18 @@ def _preview_issues(source, layout, preview, recipes, target):
     return issues
 
 
-def _plan_issues(builder, root, source, registry, construction, control_ids, page_ids, idle_issue, plans):
+def _plan_issues(builder, root, snapshot, control_ids, page_ids, idle_issue, plans):
     issues = [idle_issue] if idle_issue else []
     try:
         # 只在内存里走正式计划的校验路径，不分配实际请求或发布记录。
-        plan = builder._request(root, source, registry, construction, control_ids, page_ids, "plan", "0" * 32)
-        issues.extend(pending_issues(ProjectLayout(root), plan, construction["recipes"]))
+        plan = builder._request(root, snapshot, control_ids, page_ids, "plan", "0" * 32)
+        issues.extend(pending_issues(snapshot.layout, plan, snapshot.construction["recipes"]))
         if plans is not None and not issues:
             target = plan["targets"][0]
             plans[target["kind"], target["id"]] = plan
     except (OSError, ValueError, RuntimeError) as error:
         try:
-            issues.extend(collect_issues(builder, root, source, registry, construction, control_ids, page_ids))
+            issues.extend(collect_issues(builder, root, snapshot, control_ids, page_ids))
         except (OSError, ValueError, RuntimeError) as diagnostic:
             issues.append({"code": "unity_check_failed", "message": str(diagnostic)})
         # 不同控件的同名节点可能触发同一条规则。只去掉正式计划已报告的重复消息。
@@ -140,8 +140,9 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
         raise ProjectError(f"找不到 SmartUI 项目文件：{root}")
 
     with builder.projects._lock(root):
-        source, source_revision, registry, registry_revision, construction, revision = builder._read(root)
-        catalog, recipes = registry["controls"], construction["recipes"]
+        snapshot = builder.unity._read(root)
+        source, construction = snapshot.source, snapshot.construction
+        catalog, recipes = snapshot.registry["controls"], construction["recipes"]
         controls, pages, previews = {}, {}, []
         plans = {} if verify_request_ids else None
         idle_issue = None
@@ -153,8 +154,7 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
         references = {key for key in control_ids if key in catalog and (
             recipes.get(key, {}).get("kind") == "external" or key not in recipes and catalog[key]["prefab"] is not None)}
         if references:
-            effective = builder.unity._effective(registry, source)
-            file_issues = builder.unity._prefab_issues(root, registry, effective, _closure(references, catalog))
+            file_issues = builder.unity._prefab_issues(snapshot, _closure(references, catalog))
 
         for key in control_ids:
             if key not in catalog:
@@ -174,7 +174,7 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
                 status = "external_reference" if kind == "external" else "registered_only"
                 result.update(unity_status="blocked" if issues else status, unity_issues=issues)
             elif kind is not None:
-                issues = _plan_issues(builder, root, source, registry, construction, [key], [], idle_issue, plans)
+                issues = _plan_issues(builder, root, snapshot, [key], [], idle_issue, plans)
                 result.update(unity_status="blocked" if issues else "ready_to_plan", unity_issues=issues)
 
         for key in page_ids:
@@ -183,7 +183,7 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
                 continue
             layout = source["layouts"][key]["definition"]
             direct = {node["control_id"] for node in iter_layout_nodes(layout["nodes"]) if node["kind"] == "control"}
-            issues = _plan_issues(builder, root, source, registry, construction, [], [key], idle_issue, plans)
+            issues = _plan_issues(builder, root, snapshot, [], [key], idle_issue, plans)
             dependencies = sorted(direct.union(_closure(direct & catalog.keys(), catalog)))
             pages[key] = {"dependency_control_ids": dependencies,
                           "unity_status": "blocked" if issues else "ready_to_plan", "unity_issues": issues}
@@ -196,6 +196,7 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
                 result.update(preview_status="blocked" if issues else "ready", preview_issues=issues)
         verification_issues = _check_verifications(builder, root, verify_request_ids, plans, construction["bindings"],
                                                    controls, pages)
-        return {"revision": revision, "source_revision": source_revision, "registry_revision": registry_revision,
-                "controls": controls, "pages": pages, "unity_execution": "not_performed",
+        return {"revision": snapshot.construction_revision, "source_revision": snapshot.source_revision,
+                "registry_revision": snapshot.registry_revision, "controls": controls, "pages": pages,
+                "unity_execution": "not_performed",
                 "runtime_validation": "not_performed", "verification_issues": verification_issues}

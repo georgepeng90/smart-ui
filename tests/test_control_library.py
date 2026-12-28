@@ -1,6 +1,7 @@
 """使用临时项目、合成图像和字体验证控件库的只读查询。"""
 
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 import pytest
@@ -9,10 +10,12 @@ from smartui_mcp import browser_preview, control_library, typography
 from smartui_mcp.projects import ProjectError, ProjectStore
 from smartui_mcp.unity import UnityStore
 from smartui_mcp.unity_builds import UnityBuildStore
+from smartui_mcp.unity_contract import ControlDefinition
 from test_compositions import text_node
 from test_page_layouts import exported_project, project_font, typography_project, typography_spec
 from test_review_workflow import project
 from test_unity import BUTTON_GUID, BUTTON_PATH, button_definition, handoff_request, write_prefab
+from test_unity_builds import catalog_validations, expect_single_catalog_read
 from test_unity_recipes import definition, node, recipe, slot
 
 
@@ -105,6 +108,40 @@ def test_image_scope_and_direct_uses_without_repeated_page_scans(library, monkey
     assert result["images"]["alternate"]["uses"] == []
     assert store.search_reusable(root, "合成样片", image_scope="project")["images"] == result["images"]
     assert snapshot(root) == before
+
+
+def test_one_catalog_per_operation_and_new_revision_visible_after_publish(library):
+    root, store = library
+    with (expect_single_catalog_read(root),
+          patch.object(ControlDefinition, "model_validate", wraps=ControlDefinition.model_validate) as parse):
+        found = store.search_reusable(root, "")
+        assert parse.call_count == len(found["controls"]) == 3
+    with expect_single_catalog_read(root):
+        checked = store.inspect_control(root, "wrapper")
+        assert checked["preview_status"] == "ready"
+    with expect_single_catalog_read(root):
+        current = store.context(root)
+    public = current["controls"]["symbol"]["definition"] | {"description": "弹窗操作图标"}
+    with patch.object(control_library, "control_uses", wraps=control_library.control_uses) as uses:
+        saved = store.define_control(root, current["revision"], "symbol", public)
+        uses.assert_called_once()
+    assert saved["revision"] != checked["registry_revision"]
+    with expect_single_catalog_read(root):
+        updated = store.search_reusable(root, "弹窗操作图标")
+    assert updated["registry_revision"] == saved["revision"]
+    assert updated["controls"]["symbol"]["definition"] == public
+
+
+def test_page_update_and_derived_document_reuse_the_same_catalog(library):
+    root, store = library
+    before = store.context(root)
+    with catalog_validations() as validate:
+        store.projects.save_layout(root, before["source_revision"], "page", "示例页面", 100, 20, "#000000",
+                                   [node("control", "new", control_id="choice", parameters={})])
+        validate.assert_called_once()
+    after = store.context(root)
+    assert after["revision"] == before["revision"]
+    assert after["controls"]["choice"]["uses"][-1] == {"kind": "layout", "page_id": "page", "instance_id": "new"}
 
 
 def test_search_and_inspect_resolve_inheritance_and_return_reusable_page_node(library):

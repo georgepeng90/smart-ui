@@ -29,6 +29,8 @@ namespace SmartUI.UGUI.Editor.Tests
                 tests.RejectsReceiptWithoutSchemaVersion,
                 tests.ImportsExistingOutputFoldersWithoutRenaming,
                 tests.ReusesSavedPrefabObjectsAndRestoresOnlyTheLocalOverride,
+                tests.RejectsInvalidControlDefinitionsWithoutPageInstances,
+                tests.ValidatesEveryInstanceOfTheSameControl,
                 tests.ResizesNestedControlsWithinTheirPublicLayout,
                 tests.PreflightsVariantResizeAgainstItsCurrentBase,
                 tests.ReportsManagedPrefabChangesBeforeApplyingAnyTarget,
@@ -222,6 +224,65 @@ namespace SmartUI.UGUI.Editor.Tests
             Assert.That(replaced.Targets.Select(item => item.Status), Is.All.EqualTo("verified"));
             Assert.That(AssetDatabase.AssetPathToGUID(spritePath), Is.EqualTo(spriteGuid));
             Assert.That(replaced.Targets.Select(item => item.Sha256), Is.EqualTo(repeated.Targets.Select(item => item.Sha256)));
+        }
+
+        void RejectsInvalidControlDefinitionsWithoutPageInstances()
+        {
+            string Reject(Action<Control> change) => Run(
+                "apply",
+                updateBase: false,
+                pageOverride: false,
+                success: false,
+                configure: request =>
+                {
+                    request.Targets = new[] { request.Targets[0] };
+                    request.Controls.Remove(id + ".variant");
+                    change(request.Controls[id + ".base"]);
+                }).Error;
+
+            var missingSlot = Reject(control => control.Parameters["art"].SlotId = "missing");
+            Assert.That(missingSlot, Does.Contain(id + ".base").And.Contain("unsupported parameter 'art'"));
+            var wrongSlot = Reject(control => control.Parameters["art"].SlotId = "click");
+            Assert.That(wrongSlot, Does.Contain("unsupported parameter 'art'"));
+            var wrongType = Reject(control => control.Parameters["art"].ValueType = "string");
+            Assert.That(wrongType, Does.Contain("unsupported parameter 'art'"));
+            var invalidRange = Reject(control => control.Layout.MinHeight = -1);
+            Assert.That(invalidRange, Does.Contain(id + ".base").And.Contain("layout.min_height"));
+            var invalidDesign = Reject(control =>
+            {
+                control.Layout.MinWidth = 0;
+                control.Layout.MaxWidth = control.Width - 1;
+            });
+            Assert.That(invalidDesign, Does.Contain(id + ".base").And.Contain("design").And.Contain("layout.max_width"));
+            Assert.That(File.Exists(BuildFiles.RelativePath(TargetPath("base"))), Is.False);
+        }
+
+        void ValidatesEveryInstanceOfTheSameControl()
+        {
+            string Reject(Action<Node> change) => Run(
+                "apply",
+                updateBase: false,
+                pageOverride: true,
+                success: false,
+                configure: request =>
+                {
+                    request.Controls[id + ".base"].Parameters["art"].Required = true;
+                    var second = request.Targets[2].Nodes[1];
+                    second.Parameters["art"] = id + ".normal";
+                    change(second);
+                }).Error;
+
+            var missing = Reject(node => node.Parameters.Clear());
+            Assert.That(missing, Does.Contain("second").And.Contain("missing required parameter 'art'"));
+            var unknown = Reject(node => node.Parameters["other"] = id + ".normal");
+            Assert.That(unknown, Does.Contain("second").And.Contain("unknown parameter 'other'"));
+            var wrongType = Reject(node => node.Parameters["art"] = 42);
+            Assert.That(wrongType, Does.Contain("second.art").And.Contain("must be a string"));
+            var missingImage = Reject(node => node.Parameters["art"] = id + ".missing");
+            Assert.That(missingImage, Does.Contain("No image mapping").And.Contain(id + ".missing"));
+            var oversized = Reject(node => node.Width++);
+            Assert.That(oversized, Does.Contain("second").And.Contain(id + ".base").And.Contain("layout.max_width"));
+            Assert.That(File.Exists(BuildFiles.RelativePath(TargetPath("base"))), Is.False);
         }
 
         void ResizesNestedControlsWithinTheirPublicLayout()
