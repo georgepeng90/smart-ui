@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.19.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.20.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -20,6 +20,7 @@ SmartUI PhotoCraft v0.19.0 管理参考、风格规则、文字规范、Python �
 | 登记并查看图像 | `project_register_image`、`project_get_image` | 按资产 ID 保存和查看当前文件及来源 |
 | 导出并查看正式 PNG | `project_export_assets`、`project_get_export` | 从组件当前产物裁切 PNG，并核对交付清单 |
 | 保存并读取布局 | `project_save_layout`、`project_get_layout` | 按布局 ID 保存和查看当前定义 |
+| [提取与替换控件](#从页面分组提取和替换控件) | `project_extract_control`、`project_replace_with_control` | 使用项目、目录和制作定义的三个版本预演或整批保存选中分组 |
 | 构建和查看页面 | `project_build_layout`、`project_get_page_build` | 构建布局当前定义的离线 HTML 与 PNG，按标识读取当前构建 |
 | 查询依赖和集中重建 | `project_page_dependencies`、`project_rebuild_pages` | 定位图像、组件和文字样式的使用位置，按指定顺序重建页面 |
 | 检查不同显示场景 | `project_preview_layout_variants` | 用指定尺寸、内缩量和文案构建本机预览并汇总检查结果 |
@@ -327,6 +328,52 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 ```
 
 浏览器从控件定义解析内部图文，按实例 ID 生成 `confirm/label` 等预览节点。页面负责放置实例，控件定义负责内部排列、使用约定和子节点的适配。预览展开后同样限制为 512 个节点、32 层。Unity 从同一正式布局取得分组、图文和控件实例的静态矩形。控件制作和接入见 [Unity 接入工具](unity-tools.md)。
+
+### 从页面分组提取和替换控件
+
+已有页面里，一个价格条可能由底图和独立文字组成。若多处价格条承担同一种用途，可以用 `project_extract_control` 把其中一组定义为控件，让其他页面只传价格文案。提取和替换不需要 Unity 工程、Editor 或现成的 Prefab。
+
+两项工具默认 `operation="plan"`。预演会校验选择和实际布局，返回拟写入的实例及内部节点对应关系，保留当前版本。核对结果后，传同一组版本和 `operation="apply"` 保存。三个版本可以由同一次 `project_unity_build_context` 调用取得。
+
+| 写入参数 | 取值 |
+| --- | --- |
+| `expected_revision` | `source_revision`，项目和正式页面的版本 |
+| `expected_registry_revision` | `registry_revision`，公开目录的版本，首次为 `null` |
+| `expected_construction_revision` | `revision`，制作定义和绑定的版本，首次为 `null` |
+
+`project_extract_control` 在上述参数和 `project_root` 之外接收以下内容。
+
+```json
+{
+  "layout_id": "offers",
+  "node_id": "price-left",
+  "control_id": "offer.price",
+  "name": "价格条",
+  "description": "用于展示单个商品的价格",
+  "parameters": {"amount": "price-left.label.text"},
+  "replace_source": true
+}
+```
+
+`parameters` 的值由原节点 ID 和最后一个属性名组成，节点 ID 可含点。只允许公开文字节点的 `text` 和图像节点的 `asset_id`，无参数时传 `{}`。原值作为控件默认值。控件保留内部排列、图文、嵌套引用、组件使用约定、子节点适配及重叠规则。实例保留原分组 ID、在父级里的位置和适配。`replace_source` 默认开启，设为 `false` 时只创建控件。工具返回 `definition` 和 `recipe`，不会覆盖同名控件或推断交互逻辑。
+
+`project_replace_with_control` 使用已有控件。除 `project_root` 和三个版本外，明确给出选中的分组。
+
+```json
+{
+  "control_id": "offer.price",
+  "targets": [
+    {"layout_id": "offers", "node_id": "price-right"},
+    {"layout_id": "details", "node_id": "price"}
+  ]
+}
+```
+
+工具按树的顺序核对内部结构、布局、样式和适配，忽略不同的节点 ID 和分组外部位置。只有公开参数允许的差异才会转为实例值。分组根需要明确的设计宽高，不能直接提取整页区域或未定尺寸的分组。若有不兼容的差异、嵌套实例的业务绑定或必填业务槽位会被隐藏、版本已变化，整批停止。请先处理报出的具体差异。
+
+若内部节点仍是组件、图集元素或已导出资产的 1× 尺寸依据，替换前需要调整相应规格并重新导出受影响的资产。原分组根的 ID 和尺寸保留，引用根的规格可以沿用。也可先用 `replace_source=false` 创建控件，保留原分组。
+
+保存结果的 `revision`、`registry_revision`、`construction_revision` 可分别用于下一次操作。`replacements` 按选择返回 `layout_id`、`node_id`、`instance` 和旧节点到展开路径的 `node_map`。通过 `project_page_dependencies` 查询受影响页面，再重新构建预览。生成过预制体的页面还需单独核对对象身份和绑定，布局转换不会修改现有预制体。
 
 ### 分组与尺寸
 

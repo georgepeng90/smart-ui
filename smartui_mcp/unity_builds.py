@@ -12,7 +12,7 @@ from .unity import UnityStore, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
 from .unity_contract import ControlDefinition, parse_model
 from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
-from .unity_recipes import recipe_layout
+from .unity_recipes import recipe_layout, recipe_resource_ids
 
 
 CONSTRUCTION = "unity/construction.json"
@@ -442,14 +442,14 @@ class UnityBuildStore:
             target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
                       "base_control_id": effective[key]["base_control_id"], "nodes": nodes,
                       "overrides": deepcopy(recipe.get("overrides", [])), "slots": item["slots"], "button": recipe.get("button")}
-            direct_resources[(kind, key)] = self._resource_ids(nodes, target["overrides"], target["button"], resolved)
+            direct_resources[(kind, key)] = recipe_resource_ids(nodes, target["overrides"], target["button"], resolved)
             targets.append(target)
         for page_id, nodes in page_nodes.items():
             definition = source["layouts"][page_id]["definition"]
             targets.append({"id": page_id, "kind": "page", "path": f"Assets/SmartUI/Pages/{page_id}.prefab",
                             "width": definition["width"], "height": definition["height"], "base_control_id": None,
                             "background": definition["background"], "nodes": nodes, "overrides": [], "slots": {}, "button": None})
-            direct_resources[("page", page_id)] = self._resource_ids(nodes, [], None, resolved)
+            direct_resources[("page", page_id)] = recipe_resource_ids(nodes, [], None, resolved)
         for asset_ids, style_ids in direct_resources.values():
             extra_assets.update(asset_ids)
             extra_styles.update(style_ids)
@@ -460,7 +460,7 @@ class UnityBuildStore:
         for key in ordered:
             item = resolved[key]
             nodes = list(iter_layout_nodes(recipe_layout(item)["nodes"]))
-            assets, styles = self._resource_ids(nodes, [], item["button"], resolved)
+            assets, styles = recipe_resource_ids(nodes, [], item["button"], resolved)
             control_resources[key] = assets, styles
             control_inputs[key] = {
                 "definition": _contract(effective[key]), "recipe": item["dependencies"], "path": controls[key]["path"],
@@ -544,26 +544,6 @@ class UnityBuildStore:
                 "data_root": layout.data_root, "project_file": layout.relative(layout.project_file),
                 "result_path": layout.persistent_relative(f"{OPERATIONS}/{request_id}/result.json"), "targets": targets,
                 "assets": assets, "fonts": fonts, "controls": controls}
-
-    @staticmethod
-    def _resource_ids(nodes, overrides, button, controls):
-        assets, styles = set(), set()
-        for node in nodes:
-            if node["kind"] == "image":
-                assets.add(node["asset_id"])
-            elif node["kind"] == "text":
-                styles.add(node["text_style_id"])
-            elif node["kind"] == "control":
-                parameters = controls[node["control_id"]]["parameters"]
-                assets.update(value for key, value in node["parameters"].items() if parameters[key]["value_type"] == "asset_id")
-        for item in overrides:
-            if item["property"] == "asset_id":
-                assets.add(item["value"])
-            if item["property"] == "text_style_id":
-                styles.add(item["value"])
-        if button:
-            assets.update(button["states"].values())
-        return assets, styles
 
     @staticmethod
     def _operation_record(layout, request_id):

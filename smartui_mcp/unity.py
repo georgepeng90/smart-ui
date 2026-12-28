@@ -337,8 +337,8 @@ class UnityStore:
         if expected != current or (expected is not None and not isinstance(expected, str)):
             raise ProjectError("Unity 登记 revision 冲突，请重新读取控件目录；未启用时使用 null")
 
-    def _write(self, root, source, source_revision, registry, artifacts=None, *, include_catalog=True):
-        layout = ProjectLayout(root)
+    def _registry_artifacts(self, layout, source, registry):
+        """生成相互对应的控件登记和说明文档，交给调用方统一发布。"""
         registry_path = layout.persistent(REGISTRY)
         document_path = layout.persistent(DOCUMENT)
         if not registry_path.exists() and document_path.exists():
@@ -347,12 +347,15 @@ class UnityStore:
         document = self._render(registry, effective).encode("utf-8")
         registry["document_sha256"] = _sha(document)
         payload = (_json(registry) + "\n").encode("utf-8")
+        return {document_path: document, registry_path: payload}
+
+    def _write(self, root, source, source_revision, registry, artifacts=None, *, include_catalog=True):
+        layout = ProjectLayout(root)
+        files = dict(artifacts or {})
+        files.update(self._registry_artifacts(layout, source, registry))
         revision = spec_sha256(registry)
         result = (self._context(root, source, source_revision, registry, revision) if include_catalog
                   else {"project_root": str(root), "revision": revision, "source_revision": source_revision})
-        files = dict(artifacts or {})
-        files[document_path] = document
-        files[registry_path] = payload
         self.projects._publish_batch(layout, files)
         return result
 

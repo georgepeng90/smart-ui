@@ -28,6 +28,13 @@ class VisualCheckItem(BaseModel):
     scale: StrictFloat = 1.0
 
 
+class ControlTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    layout_id: StrictStr
+    node_id: StrictStr
+
+
 class CompositionNodeBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -134,6 +141,8 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     unity = UnityStore(projects)
     from .unity_builds import UnityBuildStore
     unity_builds = UnityBuildStore(unity)
+    from .control_editing import ControlEditor
+    control_editor = ControlEditor(unity_builds)
     server = FastMCP(
         "SmartUI PhotoCraft",
         instructions=(
@@ -371,6 +380,31 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         """读取并校验当前组合预览及来源是否仍匹配。"""
         result = await asyncio.to_thread(projects.get_composition, project_root, composition_id)
         return await asyncio.to_thread(_composition_content, result)
+
+    @server.tool()
+    async def project_extract_control(
+        project_root: str, expected_revision: StrictStr, expected_registry_revision: StrictStr | None,
+        expected_construction_revision: StrictStr | None, layout_id: StrictStr, node_id: StrictStr,
+        control_id: StrictStr, parameters: dict[StrictStr, StrictStr],
+        name: StrictStr | None = None, description: StrictStr = "", replace_source: StrictBool = True,
+        operation: Literal["plan", "apply"] = "plan",
+    ) -> Any:
+        """将页面分组提取为可复用控件。parameters 如 {"caption":"label.text","icon":"art.asset_id"}。默认预演，apply 保存。"""
+        return await asyncio.to_thread(
+            control_editor.extract, project_root, expected_revision, expected_registry_revision,
+            expected_construction_revision, layout_id, node_id, control_id, parameters,
+            name=name, description=description, replace_source=replace_source, operation=operation)
+
+    @server.tool()
+    async def project_replace_with_control(
+        project_root: str, expected_revision: StrictStr, expected_registry_revision: StrictStr | None,
+        expected_construction_revision: StrictStr | None, control_id: StrictStr, targets: list[ControlTarget],
+        operation: Literal["plan", "apply"] = "plan",
+    ) -> Any:
+        """将选定页面分组替换为同一控件的实例。保留实例 ID 与公开参数差异，默认预演，apply 整批保存。"""
+        return await asyncio.to_thread(
+            control_editor.replace, project_root, expected_revision, expected_registry_revision,
+            expected_construction_revision, control_id, [target.model_dump() for target in targets], operation=operation)
 
     @server.tool()
     async def project_save_layout(project_root: str, expected_revision: str, layout_id: StrictStr, name: StrictStr,

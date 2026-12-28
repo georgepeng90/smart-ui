@@ -32,6 +32,26 @@ def _value(value, property_name, label):
         _identifier(value, label)
 
 
+def recipe_resource_ids(nodes, overrides, button, controls):
+    assets, styles = set(), set()
+    for node in nodes:
+        if node["kind"] == "image":
+            assets.add(node["asset_id"])
+        elif node["kind"] == "text":
+            styles.add(node["text_style_id"])
+        elif node["kind"] == "control":
+            parameters = controls[node["control_id"]]["parameters"]
+            assets.update(value for key, value in node["parameters"].items() if parameters[key]["value_type"] == "asset_id")
+    for item in overrides:
+        if item["property"] == "asset_id":
+            assets.add(item["value"])
+        if item["property"] == "text_style_id":
+            styles.add(item["value"])
+    if button:
+        assets.update(button["states"].values())
+    return assets, styles
+
+
 def control_group(item, node_id):
     """将控件的内部排版规则应用到预制体根或页面实例。"""
     group = {"id": node_id, "kind": "group", "layout": item.get("root_layout", {"direction": "absolute"})}

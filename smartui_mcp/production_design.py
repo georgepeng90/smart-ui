@@ -30,6 +30,32 @@ def _validate_sprite(sprite, *, atlas):
             raise ValueError("design.outsets 必须包含四边非负整数 left、right、top、bottom")
 
 
+def require_preserved_design_bases(state, replacements):
+    """内部节点移入控件前，检查其他组件和正式导出仍在使用的页面尺寸依据。"""
+    from .projects import ProjectError
+
+    removed = {(change["layout_id"], key) for change in replacements for key in change["node_map"]}
+    conflicts = []
+
+    def check(design, owner):
+        basis = design.get("basis") if isinstance(design, dict) else None
+        if isinstance(basis, dict) and (basis["layout_id"], basis["node_id"]) in removed:
+            conflicts.append(f"{owner} 引用 {basis['layout_id']}/{basis['node_id']}")
+
+    for key, component in state["components"].items():
+        design = component["spec"].get("design", {})
+        check(design, f"组件 {key} 的 spec.design.basis")
+        for sprite_id, sprite in design.get("sprites", {}).items():
+            check(sprite, f"组件 {key} 的图集元素 {sprite_id}")
+    for key, image in state["images"].items():
+        provenance = image["provenance"]
+        if provenance["kind"] == "component_export":
+            check(provenance.get("design"), f"导出资产 {key} 的 provenance.design.basis")
+    if conflicts:
+        raise ProjectError("替换会移除仍在使用的 1× 设计依据：" + "，".join(conflicts)
+                           + "。请先调整对应组件的尺寸依据并重新导出受影响的资产")
+
+
 def _layout_issue(state, sprite, reference):
     from .page_layouts import iter_layout_nodes
 
