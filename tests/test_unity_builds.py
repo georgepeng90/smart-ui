@@ -10,7 +10,8 @@ from unittest.mock import patch
 from PIL import Image
 import pytest
 
-from smartui_mcp import unity, unity_contract, unity_recipes
+from smartui_mcp import unity, unity_builds, unity_contract, unity_recipes
+from smartui_mcp.delivery import check_delivery
 from smartui_mcp.projects import ProjectError, ProjectStore, _sha
 from smartui_mcp.layout import ProjectLayout
 from smartui_mcp.unity import DOCUMENT, REGISTRY, UnityStore
@@ -22,7 +23,7 @@ from test_control_pages import control
 from test_page_layouts import image_node, label, project_font, save, typography_project, typography_spec
 from test_review_workflow import project as drawing_project, record_sample_run
 from test_export_workflow import export_item
-from test_unity import BUTTON_GUID, write_prefab
+from test_unity import BUTTON_GUID, BUTTON_PATH, write_prefab
 from test_unity_recipes import definition, slot
 
 
@@ -191,9 +192,10 @@ def catalog_validations():
 
 
 @contextmanager
-def expect_single_catalog_read(root):
+def expect_single_catalog_read(root, *additional_files):
     layout = ProjectLayout(root)
     reads = {layout.persistent(name): 0 for name in (REGISTRY, CONSTRUCTION)}
+    reads.update(dict.fromkeys(additional_files, 0))
     read_bytes = Path.read_bytes
 
     def read(path):
@@ -703,10 +705,51 @@ def test_only_target_dependencies_are_checked_when_planning_and_registering(buil
     assert not any(name.endswith("/other.prefab") for name in checked)
     save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)])
     checked.clear()
-    prepare(builder, root, [], ["screen"], "plan")
+    prefab = Path(root) / request["request"]["targets"][0]["path"]
+    reads = {prefab: 0, prefab.with_suffix(".prefab.meta"): 0,
+             ProjectLayout(root).persistent("unity/import-state/base/button.json"): 0}
+    read_bytes = Path.read_bytes
+
+    def read(path):
+        if path in reads:
+            reads[path] += 1
+        return read_bytes(path)
+
+    # 登记和基线各读一次，不能再为未选中的依赖计算目标文件预期状态。
+    with patch.object(Path, "read_bytes", read):
+        plan = prepare(builder, root, [], ["screen"], "plan")["request"]
+    assert [(item["kind"], item["id"]) for item in plan["targets"]] == [("page", "screen")]
+    assert all(count == 1 for count in reads.values()), reads
     assert checked == ["Assets/SmartUI/Controls/button.prefab"]
     builder.unity.context(root)
     assert any(name.endswith("/other.prefab") for name in checked)
+
+
+def test_shared_control_is_signed_once_but_pages_still_require_its_current_baseline(builder_project):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button")
+    built = prepare(builder, root, ["button"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    assert builder.execute(root, built["request_id"])["status"] == "completed"
+    pages = ["button", "screen"]
+    for key in pages:
+        save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)], layout_id=key)
+
+    with patch.object(unity_builds, "_direct_sha256", wraps=unity_builds._direct_sha256) as sign:
+        report = check_delivery(builder, root, ["button"], pages)
+    assert [(call.args[0]["kind"], call.args[0]["id"]) for call in sign.call_args_list] == [
+        ("base", "button"), ("page", "button"), ("page", "screen")]
+    assert all(report["pages"][key]["unity_status"] == "ready_to_plan" for key in pages)
+
+    # 同名控件本身可以重新构建，但每个依赖它的页面都必须单独报告基线不一致。
+    baseline = ProjectLayout(root).persistent("unity/import-state/base/button.json")
+    data = json.loads(baseline.read_bytes()) | {"guid": "d" * 32}
+    baseline.write_text(json.dumps(data), encoding="utf-8")
+    report = check_delivery(builder, root, ["button"], pages)
+    assert report["controls"]["button"]["unity_status"] == "ready_to_plan"
+    for page in report["pages"].values():
+        assert page["unity_status"] == "blocked"
+        assert any("构建基线不一致" in issue["message"] for issue in page["unity_issues"])
 
 
 @pytest.mark.parametrize(("tamper_middle", "edit_project"), [(False, True), (True, True), (True, False)])
@@ -838,6 +881,24 @@ def test_target_dependency_signature_does_not_include_an_unrelated_target(builde
     alone = prepare(builder, root, ["button"], operation="plan")["request"]["targets"][0]
     combined = prepare(builder, root, ["button", "other"], operation="plan")["request"]["targets"][0]
     assert combined == alone
+
+
+def test_external_prefab_needs_no_build_baseline_and_only_affects_its_own_page(builder_project):
+    root, store, builder, _ = builder_project
+    drawing = {"kind": "external", "width": 18, "height": 12, "nodes": [image_node("bg", x=0, y=0)],
+               "slots": {}, "button": None}
+    saved = builder.define_recipe(root, builder.context(root)["revision"], "button", drawing, definition())
+    write_prefab(Path(root), BUTTON_PATH, BUTTON_GUID)
+    builder.unity.register_prefab(root, saved["registry_revision"], "button", BUTTON_PATH, BUTTON_GUID, {})
+    save(store, store.context(root), [control("start", "button", x=2, y=2, width=18, height=12)])
+    save(store, store.context(root), [image_node()], layout_id="plain")
+
+    alone = prepare(builder, root, [], ["plain"], "plan")["request"]
+    both = prepare(builder, root, [], ["screen", "plain"], "plan")["request"]
+    assert alone["controls"] == {}
+    assert both["controls"]["button"]["path"] == BUTTON_PATH
+    assert [(target["kind"], target["id"]) for target in both["targets"]] == [("page", "screen"), ("page", "plain")]
+    assert both["targets"][1] == alone["targets"][0]
 
 
 def test_explicit_asset_parameter_is_collected_and_pixel_change_only_affects_dependency(builder_project, tmp_path):

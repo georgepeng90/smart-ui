@@ -1,18 +1,18 @@
 """从制作定义生成 Unity CLI 请求，核对执行产物并维护当前登记。"""
 
 from copy import deepcopy
+from dataclasses import dataclass
 from graphlib import TopologicalSorter
 import json
 import re
 from uuid import uuid4
 
-from .delivery_checks import (binding_issues, font_issues, instance_issues, layout_issues, override_issues,
-                              pending_issues, sprite_issues)
+from .delivery_checks import binding_issues, font_issues, override_issues, pending_issues, sprite_issues
 from .layout import ProjectLayout, UNITY_SPRITES
 from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
-from .unity import UnityStore, _contract, _fields
+from .unity import UnityStore, _closure, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
-from .unity_geometry import check_static_sizes
+from .unity_inputs import BuildInputs, require_clear
 from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
 from .unity_recipes import recipe_layout, recipe_resource_ids
 
@@ -87,11 +87,6 @@ def read_construction(root, *, layout=None):
         raise ProjectError(f"无法读取 {CONSTRUCTION}：{error}") from error
 
 
-def _file_hash(layout, path):
-    file = layout.resolve(path)
-    return _sha(file.read_bytes()) if file.is_file() else None
-
-
 def _inspect_result_prefab(root, request, registry, target, item, sources):
     path = item["path"]
     local = item["slot_bindings"]
@@ -141,42 +136,93 @@ def _inspect_result_prefab(root, request, registry, target, item, sources):
     return file
 
 
-def _require_clear(issues):
-    issue = next(issues, None)
-    if issue:
-        raise ProjectError(issue["message"])
+@dataclass
+class _ControlPlan:
+    """同一快照中的控件输入。构建目标和依赖共用直接摘要，外部控件只提供引用。"""
+    reference: dict
+    dependency_input: dict
+    resources: tuple[set, set]
+    direct_input: dict | None = None
+    direct_resources: tuple[set, set] | None = None
+    direct_sha256: str | None = None
 
 
-def _flat_nodes(state, definition, recipes, *, control=False):
-    from .page_layouts import iter_layout_nodes, resolve_definition
-    _require_clear(layout_issues(iter_layout_nodes(definition["nodes"])))
-    layout = recipe_layout(definition) if control else definition
-    resolved = resolve_definition(state, layout, include_layout_tree=True)
-    if resolved.get("baseline_groups"):
-        raise ProjectError("Unity 静态构建暂不支持基线排列")
-    check_static_sizes(state, recipes, resolved)
-    result = []
-    adaptation = resolved.get("unity_adaptation", {})
+def _control_plan(inputs, key):
+    from .component_usage import get_usage
+    from .page_layouts import iter_layout_nodes
 
-    def visit(nodes, parent=None, x=0, y=0):
-        for node in nodes:
-            if node["kind"] == "control" and node["parameters"]:
-                _require_clear(instance_issues(state, recipes, node))
-            item = {key: deepcopy(node[key]) for key in (
-                "id", "kind", "width", "height", "asset_id", "text", "text_style_id", "align", "wrap", "overflow",
-                "control_id", "parameters") if key in node}
-            item.update(parent_id=parent, x=node["x"] - x, y=node["y"] - y)
-            for field in ("anchor_min", "anchor_max", "pivot"):
-                if field in adaptation.get(node["id"], {}):
-                    item[field] = adaptation[node["id"]][field]
-            result.append(item)
-            if node["kind"] == "group":
-                visit(node["children"], node["id"], node["x"], node["y"])
+    snapshot = inputs.snapshot
+    source = snapshot.source
+    resolved, definition = source["unity_controls"], snapshot.effective[key]
+    item, recipe = resolved[key], snapshot.construction["recipes"][key]
+    kind = recipe["kind"]
+    prefab = snapshot.registry["controls"][key]["prefab"]
+    output = f"Assets/SmartUI/Controls/{key}.prefab"
+    if prefab:
+        if kind != "external" and prefab["file"]["path"] != output:
+            raise ProjectError(f"控件 {key} 已登记其他路径，请使用 external 定义引用已有预制体")
+        output = prefab["file"]["path"]
+    reference = {"path": output, "guid": prefab["file"]["guid"] if prefab else None,
+                 "sha256": prefab["file"]["sha256"] if prefab else None,
+                 "meta_sha256": prefab["file"]["meta_sha256"] if prefab else None,
+                 "width": item["width"], "height": item["height"], "layout": item["layout"],
+                 "slots": item["slots"], "parameters": item["parameters"],
+                 "slot_sources": prefab["slot_sources"] if prefab else {}}
+    nodes = list(iter_layout_nodes(recipe_layout(item)["nodes"]))
+    dependency_input = {
+        "definition": _contract(definition), "recipe": item["dependencies"], "path": output,
+        "component_usage": {node["component_id"]: get_usage(source, node["component_id"])
+                            for node in nodes if node["kind"] == "group" and "component_id" in node},
+        # 生成控件的文件身份另行核对，首次登记不会改变制作输入。
+        "external_prefab": prefab if kind == "external" else None,
+    }
+    resources = recipe_resource_ids(nodes, [], item["button"], resolved)
+    if kind == "external":
+        return _ControlPlan(reference, dependency_input, resources)
 
-    tree = resolved["layout_tree"]
-    # 排版时的 root 就是预制体本身，直接子节点相对它定位。
-    visit(tree[0]["children"] if control and tree[0]["id"] == "root" else tree)
-    return result
+    base = definition["base_control_id"]
+    overrides = recipe.get("overrides", [])
+    if kind == "variant":
+        require_clear(override_issues(resolved[base], overrides, f"变体 {key}", source["images"]))
+        # 变体只写覆盖项，继承的图文仍属于依赖输入。
+        direct_resources = recipe_resource_ids([], overrides, None, resolved)
+        nodes = []
+    else:
+        nodes = inputs.flat_nodes(key, control=True)
+        direct_resources = resources
+    direct = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
+              "base_control_id": base, "nodes": nodes, "overrides": overrides, "slots": item["slots"],
+              "button": recipe.get("button")}
+    return _ControlPlan(reference, dependency_input, resources, direct, direct_resources)
+
+
+def _direct_sha256(target, resource_ids, assets, fonts, controls):
+    # 资源的生成前摘要不是设计输入，不能让首次创建后的第二次请求误判为修改。
+    asset_ids, style_ids = resource_ids
+    images = {key: {field: assets[key][field] for field in ("output_path", "width", "height", "geometry")}
+              for key in asset_ids}
+    nested = {node["control_id"] for node in target["nodes"] if node["kind"] == "control"}
+    if target["kind"] == "variant":
+        target = {key: value for key, value in target.items() if key not in ("slots", "width", "height")}
+    return spec_sha256({"target": target, "assets": images,
+        "fonts": {key: {field: value for field, value in fonts[key].items()
+                        if not field.endswith("_sha256") or field == "font_asset_sha256"} for key in style_ids},
+        "nested_identity": {key: controls[key]["path"] for key in nested}})
+
+
+def _check_dependency(inputs, key, plan):
+    snapshot = inputs.snapshot
+    kind = plan.direct_input["kind"]
+    try:
+        baseline = inputs.baseline(kind, key)
+    except (OSError, ValueError) as error:
+        path = snapshot.layout.persistent(f"unity/import-state/{kind}/{key}.json")
+        raise ProjectError(f"请先构建依赖控件 {key}，无法读取当前构建基线：{path}") from error
+    if (not isinstance(baseline, dict) or baseline.get("project_id") != snapshot.source["project_id"]
+            or baseline.get("path") != plan.reference["path"] or baseline.get("guid") != plan.reference["guid"]
+            or baseline.get("direct_sha256") != plan.direct_sha256):
+        raise ProjectError(f"请先构建依赖控件 {key}，当前制作输入与构建基线不一致")
+    inputs.checked_dependencies.add(key)
 
 
 class UnityBuildStore:
@@ -280,7 +326,7 @@ class UnityBuildStore:
                 if slots[slot]["kind"] not in ("content", "event", "data") or not isinstance(value, str) or not value.strip():
                     raise ProjectError(f"页面 {page_id}/{instance}/{slot} 必须是业务槽位的非空绑定键")
         if require_complete:
-            _require_clear(binding_issues(effective, instances, page_id, bindings))
+            require_clear(binding_issues(effective, instances, page_id, bindings))
 
     def prepare(self, project_root, expected_revision, control_ids, page_ids, operation="plan", adopt_matching=False):
         from .page_layouts import reference_size_check
@@ -305,11 +351,11 @@ class UnityBuildStore:
             construction = snapshot.construction
             self._ensure_idle(root)
             request_id = uuid4().hex
-            request = self._request(root, snapshot, control_ids, page_ids, operation, request_id)
+            request = self._request(BuildInputs(snapshot), control_ids, page_ids, operation, request_id)
             if adopt_matching:
                 request["adopt_matching"] = True
             layout = snapshot.layout
-            _require_clear(pending_issues(layout, request, construction["recipes"]))
+            require_clear(pending_issues(layout, request, construction["recipes"]))
             request_path = layout.persistent_relative(f"{OPERATIONS}/{request_id}/request.json")
             record = {"schema_version": 1, "request_id": request_id, "operation": operation, "status": "prepared",
                       "request_sha256": _sha(_bytes(request)), "source_revision": snapshot.source_revision,
@@ -324,8 +370,8 @@ class UnityBuildStore:
                     "reference_size_checks": size_checks,
                     "status": "prepared", "unity_execution": "not_performed"}
 
-    def _request(self, root, snapshot, control_ids, page_ids, operation, request_id,
-                 *, check_dependency_inputs=True, written_controls=()):
+    def _request(self, inputs, control_ids, page_ids, operation, request_id, *, written_controls=()):
+        snapshot = inputs.snapshot
         source, registry, construction = snapshot.source, snapshot.registry, snapshot.construction
         config = construction["config"]
         if config is None:
@@ -343,7 +389,7 @@ class UnityBuildStore:
         page_nodes, selected = {}, set(control_ids)
         for page_id in page_ids:
             self._bindings(snapshot, page_id, construction["bindings"].get(page_id, {}), require_complete=True)
-            page_nodes[page_id] = _flat_nodes(source, source["layouts"][page_id]["definition"], recipes)
+            page_nodes[page_id] = inputs.flat_nodes(page_id)
             selected.update(node["control_id"] for node in page_nodes[page_id] if node["kind"] == "control")
         graph = {}
 
@@ -363,95 +409,36 @@ class UnityBuildStore:
         for key in sorted(selected):
             visit(key)
         ordered = list(TopologicalSorter(graph).static_order())
-        closure = {}
-        for key in ordered:
-            closure[key] = {key}
-            for dependency in graph[key]:
-                closure[key].update(closure[dependency])
-        # 先构建并登记控件，再单独构建页面；不让页面引用尚未核对的对象身份。
-        dependencies = [key for key in ordered if key not in control_ids]
-        if check_dependency_inputs:
-            issues = self.unity._prefab_issues(snapshot, dependencies, written_controls=written_controls)
-            for key in dependencies:
-                if key in issues:
-                    raise ProjectError(f"请先构建或核对依赖控件 {key}：{issues[key]['message']}")
-        dependencies = [key for key in dependencies if recipes[key]["kind"] != "external"]
-        if check_dependency_inputs and dependencies:
-            current = self._request(root, snapshot, dependencies, [], "plan", request_id,
-                                     check_dependency_inputs=False, written_controls=written_controls)
-            for target in current["targets"]:
-                key, kind = target["id"], target["kind"]
-                baseline_path = layout.persistent(f"unity/import-state/{kind}/{key}.json")
-                try:
-                    baseline = json.loads(baseline_path.read_bytes())
-                except (OSError, ValueError) as error:
-                    raise ProjectError(f"请先构建依赖控件 {key}，无法读取当前构建基线：{baseline_path}") from error
-                if (not isinstance(baseline, dict) or baseline.get("project_id") != source["project_id"]
-                        or baseline.get("path") != target["path"]
-                        or baseline.get("guid") != registry["controls"][key]["prefab"]["file"]["guid"]
-                        or baseline.get("direct_sha256") != target["direct_sha256"]):
-                    raise ProjectError(f"请先构建依赖控件 {key}，当前制作输入与构建基线不一致")
+        # 目标由本次请求写入。其余控件必须先登记，生成的控件还必须与构建基线一致。
+        requested = set(control_ids)
+        dependencies = [key for key in ordered if key not in requested and key not in inputs.checked_dependencies]
+        issues = self.unity._prefab_issues(snapshot, dependencies, written_controls=written_controls)
+        for key in dependencies:
+            if key in issues:
+                raise ProjectError(f"请先构建或核对依赖控件 {key}：{issues[key]['message']}")
+
+        plans = inputs.control_plans
         controls, targets = {}, []
         extra_assets, extra_styles = set(), set()
-        direct_resources = {}
         for key in ordered:
-            item, recipe = resolved[key], recipes[key]
-            prefab = registry["controls"][key]["prefab"]
-            output = f"Assets/SmartUI/Controls/{key}.prefab"
-            if prefab is not None:
-                output = prefab["file"]["path"]
-                if recipe["kind"] != "external" and output != f"Assets/SmartUI/Controls/{key}.prefab":
-                    raise ProjectError(f"控件 {key} 已登记其他路径，请使用 external 定义引用已有预制体")
-            controls[key] = {"path": output, "guid": prefab["file"]["guid"] if prefab else None,
-                             "sha256": prefab["file"]["sha256"] if prefab else None,
-                             "meta_sha256": prefab["file"]["meta_sha256"] if prefab else None,
-                             "width": item["width"], "height": item["height"], "layout": item["layout"],
-                             "slots": item["slots"],
-                             "parameters": item["parameters"], "slot_sources": prefab["slot_sources"] if prefab else {}}
-            if key not in control_ids:
-                continue
-            kind = recipe["kind"]
-            if kind == "variant":
-                _require_clear(override_issues(resolved[effective[key]["base_control_id"]], recipe["overrides"],
-                                               f"变体 {key}", source["images"]))
-            nodes = [] if kind == "variant" else _flat_nodes(source, item, recipes, control=True)
-            target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
-                      "base_control_id": effective[key]["base_control_id"], "nodes": nodes,
-                      "overrides": deepcopy(recipe.get("overrides", [])), "slots": item["slots"], "button": recipe.get("button")}
-            direct_resources[(kind, key)] = recipe_resource_ids(nodes, target["overrides"], target["button"], resolved)
-            targets.append(target)
-        for page_id, nodes in page_nodes.items():
-            definition = source["layouts"][page_id]["definition"]
-            targets.append({"id": page_id, "kind": "page", "path": f"Assets/SmartUI/Pages/{page_id}.prefab",
-                            "width": definition["width"], "height": definition["height"], "base_control_id": None,
-                            "background": definition["background"], "nodes": nodes, "overrides": [], "slots": {}, "button": None})
-            direct_resources[("page", page_id)] = recipe_resource_ids(nodes, [], None, resolved)
-        for asset_ids, style_ids in direct_resources.values():
-            extra_assets.update(asset_ids)
-            extra_styles.update(style_ids)
-        # 构建只收集实际节点、状态和覆盖使用的图文，目录展示图仅在引用时导入。
-        from .component_usage import get_usage
-        from .page_layouts import iter_layout_nodes
-        control_resources, control_inputs = {}, {}
-        for key in ordered:
-            item = resolved[key]
-            nodes = list(iter_layout_nodes(recipe_layout(item)["nodes"]))
-            assets, styles = recipe_resource_ids(nodes, [], item["button"], resolved)
-            control_resources[key] = assets, styles
-            control_inputs[key] = {
-                "definition": _contract(effective[key]), "recipe": item["dependencies"], "path": controls[key]["path"],
-                "component_usage": {node["component_id"]: get_usage(source, node["component_id"])
-                                    for node in nodes if node["kind"] == "group" and "component_id" in node},
-                # 生成控件的文件身份另行核对，首次登记不会改变制作输入。
-                "external_prefab": registry["controls"][key]["prefab"] if recipes[key]["kind"] == "external" else None,
-            }
+            if key not in plans:
+                plans[key] = _control_plan(inputs, key)
+            plan = plans[key]
+            controls[key] = plan.reference
+            extra_assets.update(plan.resources[0])
+            extra_styles.update(plan.resources[1])
+        page_resources = {}
+        for key, nodes in page_nodes.items():
+            assets, styles = recipe_resource_ids(nodes, [], None, resolved)
+            page_resources[key] = assets, styles
             extra_assets.update(assets)
             extra_styles.update(styles)
+        # 构建只收集实际节点、状态和覆盖使用的图文，目录展示图仅在引用时导入。
         components = {component for key in ordered for component in effective[key]["source_component_ids"]}
-        resources = self.unity._sources(root, source, extra_assets, extra_styles, components)
+        resources = inputs.sources(self.unity, extra_assets, extra_styles, components)
         assets, fonts, font_inputs = resources["assets"], {}, {}
         for key, asset in assets.items():
-            _require_clear(sprite_issues(key, asset))
+            require_clear(sprite_issues(key, asset))
             asset.setdefault("geometry", None)
             asset["output_path"] = f"{UNITY_SPRITES}/{key}.png"
             if asset["path"].rpartition("/")[0].casefold() == UNITY_SPRITES.casefold():
@@ -459,61 +446,71 @@ class UnityBuildStore:
                 if (asset["path"] != asset["output_path"] or record.get("output_path") != asset["path"]
                         or record["provenance"]["kind"] != "component_export"):
                     raise ProjectError(f"Unity 构建目录只复用同一资产正式导出的 PNG：{asset['path']}")
-            asset["expected"] = {"sha256": _file_hash(layout, asset["output_path"]),
-                                 "meta_sha256": _file_hash(layout, asset["output_path"] + ".meta")}
+            asset["expected"] = {"sha256": inputs.file_hash(asset["output_path"]),
+                                 "meta_sha256": inputs.file_hash(asset["output_path"] + ".meta")}
         for key, style in resources["text_styles"].items():
-            _require_clear(font_issues(config, key, style))
+            require_clear(font_issues(config, key, style))
             fonts[key] = deepcopy(config["fonts"][key]) | {
                 field: deepcopy(style[field]) for field in ("font_size", "line_height", "letter_spacing", "fill")}
             font_inputs[key] = {"source_sha256": style["font_sha256"]}
             for prefix in ("font_asset", "material"):
                 path = fonts[key][prefix + "_path"]
-                digest = _file_hash(layout, path)
+                digest = inputs.file_hash(path)
                 if digest is None:
                     raise ProjectError(f"Unity 文字角色 {key} 的资源不存在：{path}")
                 font_inputs[key][prefix] = digest
                 try:
-                    text = layout.resolve(path + ".meta").read_text(encoding="utf-8")
+                    text = inputs.font_meta(path + ".meta")
                 except (OSError, UnicodeError) as error:
                     raise ProjectError(f"Unity 文字角色 {key} 无法读取资源 .meta：{path}") from error
                 if not re.search(r"(?m)^guid: " + fonts[key][prefix + "_guid"] + r"\s*$", text):
                     raise ProjectError(f"Unity 文字角色 {key} 的资源 GUID 不符：{path}")
                 fonts[key][prefix + "_sha256"] = digest
-                fonts[key][prefix + "_meta_sha256"] = _file_hash(layout, path + ".meta")
+                fonts[key][prefix + "_meta_sha256"] = inputs.file_hash(path + ".meta")
+        for key in ordered:
+            plan = plans[key]
+            if plan.direct_input is None:
+                continue
+            if plan.direct_sha256 is None:
+                plan.direct_sha256 = _direct_sha256(plan.direct_input, plan.direct_resources, assets, fonts, controls)
+            if key in requested:
+                targets.append(plan.direct_input | {"direct_sha256": plan.direct_sha256})
+            elif key not in inputs.checked_dependencies:
+                _check_dependency(inputs, key, plan)
+        for key, nodes in page_nodes.items():
+            definition = source["layouts"][key]["definition"]
+            page = {"id": key, "kind": "page", "path": f"Assets/SmartUI/Pages/{key}.prefab",
+                    "width": definition["width"], "height": definition["height"], "base_control_id": None,
+                    "background": definition["background"], "nodes": nodes, "overrides": [], "slots": {}, "button": None}
+            page["direct_sha256"] = _direct_sha256(page, page_resources[key], assets, fonts, controls)
+            targets.append(page)
+
         for target in targets:
             kind, key = target["kind"], target["id"]
-            asset_ids, style_ids = direct_resources[(kind, key)]
-            # 资源的生成前摘要不是设计输入，不能让首次创建后的第二次请求误判为修改。
-            images = {asset_id: {field: assets[asset_id][field] for field in ("output_path", "width", "height", "geometry")}
-                      for asset_id in asset_ids}
-            nested = {node["control_id"] for node in target["nodes"] if node["kind"] == "control"}
-            identity = {control_id: controls[control_id]["path"] for control_id in nested}
-            own = deepcopy(target)
-            if kind == "variant":
-                own.pop("slots")
-                own.pop("width")
-                own.pop("height")
-            target["direct_sha256"] = spec_sha256({"target": own, "assets": images,
-                "fonts": {style_id: {field: value for field, value in fonts[style_id].items()
-                                     if not field.endswith("_sha256") or field == "font_asset_sha256"}
-                          for style_id in style_ids}, "nested_identity": identity})
-            scoped_controls = closure[key] if kind != "page" else set().union(*(closure[control_id] for control_id in nested))
-            dependency_assets, dependency_styles = set(asset_ids), set(style_ids)
+            if len(targets) == 1:
+                scoped_controls = ordered
+            elif kind == "page":
+                nested = {node["control_id"] for node in target["nodes"] if node["kind"] == "control"}
+                scoped_controls = _closure(nested, registry["controls"])
+            else:
+                scoped_controls = _closure([key], registry["controls"])
+            dependency_assets, dependency_styles = set(), set()
+            if kind == "page":
+                dependency_assets.update(page_resources[key][0])
+                dependency_styles.update(page_resources[key][1])
             source_components = set()
             for control_id in scoped_controls:
-                image_ids, text_ids = control_resources[control_id]
+                image_ids, text_ids = plans[control_id].resources
                 dependency_assets.update(image_ids)
                 dependency_styles.update(text_ids)
                 source_components.update(effective[control_id]["source_component_ids"])
-            target["dependency_sha256"] = spec_sha256({"controls": {control_id: control_inputs[control_id]
+            target["dependency_sha256"] = spec_sha256({"controls": {control_id: plans[control_id].dependency_input
                                                                   for control_id in scoped_controls},
                 "assets": {asset_id: {k: v for k, v in assets[asset_id].items() if k != "expected"}
                            for asset_id in dependency_assets},
                 "fonts": {style_id: {"mapping": fonts[style_id], "sources": font_inputs[style_id]} for style_id in dependency_styles},
                 "components": {component_id: resources["component_inputs"][component_id] for component_id in source_components}})
-            target["expected"] = {"prefab_sha256": _file_hash(layout, target["path"]),
-                                  "meta_sha256": _file_hash(layout, target["path"] + ".meta"),
-                                  "baseline_sha256": _file_hash(layout, layout.persistent_relative(f"unity/import-state/{kind}/{key}.json"))}
+            target["expected"] = inputs.expected_files(kind, key, target["path"])
         return {"schema_version": BUILD_SCHEMA_VERSION, "request_id": request_id, "operation": operation,
                 "project_id": source["project_id"],
                 "data_root": layout.data_root, "project_file": layout.relative(layout.project_file),
@@ -592,7 +589,7 @@ class UnityBuildStore:
         page_ids = [target["id"] for target in request["targets"] if target["kind"] == "page"]
         if record["bindings"] != {key: snapshot.construction["bindings"].get(key, {}) for key in page_ids}:
             raise ProjectError("Unity 请求所选页面的业务绑定已改变")
-        current = self._request(root, snapshot, control_ids, page_ids,
+        current = self._request(BuildInputs(snapshot), control_ids, page_ids,
                                 request["operation"], request["request_id"],
                                 written_controls=set(control_ids) if executed else ())
         if not executed:

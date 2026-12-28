@@ -473,46 +473,9 @@ class UnityStore:
             lines.append("")
         return "\n".join(lines) + "\n"
 
-    def _sources(self, root, source, assets, styles, components):
-        from .image_assets import verify_image_record
-        from .page_dependencies import asset_source_issues, component_needs_review
-        from .typography import resolve_style, validate_font
-
-        layout = ProjectLayout(root)
-        image_issues = asset_source_issues(source, asset_ids=assets)
-        images, typography, component_inputs = {}, {}, {}
-        for key in sorted(assets):
-            if key not in source["images"]:
-                raise ProjectError(f"接入资产不存在：{key}")
-            if key in image_issues:
-                raise ProjectError(f"接入资产 {key} 来源过期：{image_issues[key]['action']}")
-            record = source["images"][key]
-            layout.require_persistent_input(record["path"], f"Unity 资产 {key}")
-            verify_image_record(record)
-            images[key] = {field: deepcopy(record[field]) for field in ("path", "sha256", "width", "height")}
-            images[key]["path"] = layout.relative(record["path"])
-            if "geometry" in record:
-                images[key]["geometry"] = deepcopy(record["geometry"])
-        fonts = {}
-        for key in sorted(styles):
-            style = resolve_style(source["typography"], key)
-            validate_font(style["font_path"], style["font_sha256"], label=f"Unity 文字角色 {key}", cache=fonts)
-            typography[key] = deepcopy(style)
-            typography[key]["font_path"] = layout.relative(style["font_path"])
-        for key in sorted(components):
-            component = source["components"][key]
-            if component_needs_review(source, component, spec_sha256(source["style"]["parameters"])):
-                raise ProjectError(f"来源组件 {key} 尚未按当前输入制作，请先完成制作与导出")
-            for field in ("document", "preview", "plan_path", "style_snapshot_path"):
-                layout.require_persistent_input(component["latest_run"][field], f"Unity 来源组件 {key}/{field}")
-            for field in ("document", "preview"):
-                ProjectStore._run_artifact(component["latest_run"], field)
-            self.projects._review_run(source, key)
-            component_inputs[key] = {"spec_sha256": spec_sha256(component["spec"]),
-                                    "run": deepcopy(component["latest_run"]["artifact_hashes"])}
-        return {"assets": images, "text_styles": typography, "component_inputs": component_inputs}
-
     def prepare_handoff(self, project_root, expected_revision, handoff_id, request):
+        from .unity_inputs import BuildInputs
+
         root = self.projects._root(project_root)
         _identifier(handoff_id, "handoff_id")
         with self.projects._lock(root):
@@ -540,6 +503,7 @@ class UnityStore:
                               "slot_sources": deepcopy(registry["controls"][key]["prefab"]["slot_sources"])} for key in closure}
             pages, signatures, changes = [], {}, {}
             all_assets, all_styles, all_components = {}, {}, {}
+            inputs = BuildInputs(snapshot)
             for page in request["pages"]:
                 page_keys = _closure({node["control_id"] for node in page["instances"]}, registry["controls"])
                 assets = {value for node in page["instances"] for parameter, value in node["parameters"].items()
@@ -550,7 +514,7 @@ class UnityStore:
                     styles.update(effective[key]["text_style_ids"])
                     components.update(effective[key]["source_component_ids"])
                 try:
-                    resources = self._sources(root, source, assets, styles, components)
+                    resources = inputs.sources(self, assets, styles, components)
                 except (ValueError, OSError) as error:
                     raise ProjectError(f"页面 {page['id']} 的来源未就绪：{error}") from error
                 all_assets.update(resources["assets"])

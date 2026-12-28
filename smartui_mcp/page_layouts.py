@@ -8,7 +8,7 @@ from typing import NamedTuple
 from . import typography
 from .comparisons import _check_output_size
 from .component_usage import check_component_states, get_usage, resolve_usage
-from .image_assets import verify_image_record
+from .image_assets import verify_image_once
 from .layout_constraints import arrange_definition, validate_group_layout, validate_insets
 from .slicing import image_patches
 
@@ -343,7 +343,7 @@ def _layout_tree(nodes, placed, groups):
 
 
 def resolve_definition(state, definition, *, include_layout_tree=False, preview=None, control_states=None,
-                       verified_images=None):
+                       image_checks=None):
     """解析当前资产和文字样式，校验构建输入使用的真实文件。"""
     result = deepcopy(definition)
     expanded = expand_preview_controls(state, result["nodes"], control_states=control_states)
@@ -394,16 +394,15 @@ def resolve_definition(state, definition, *, include_layout_tree=False, preview=
     if usages:
         result["component_usage"] = _resolve_component_usages(state, groups, usages)
     # 只有同一份项目快照的批量预检才能共用文件校验结果，节点几何仍逐个检查。
-    verified = set() if verified_images is None else verified_images
+    if image_checks is None:
+        image_checks = {}
     for node in result["nodes"]:
         if node["kind"] != "image":
             continue
         record = state.get("images", {}).get(node["asset_id"])
         if record is None:
             raise ValueError(f"节点 {node['id']} 引用不存在的资产：{node['asset_id']}")
-        if node["asset_id"] not in verified:
-            verify_image_record(record)
-            verified.add(node["asset_id"])
+        verify_image_once(node["asset_id"], record, image_checks)
         geometry = image_geometry(record)
         try:
             patches = image_patches(geometry, (record["width"], record["height"]), (node["width"], node["height"]))

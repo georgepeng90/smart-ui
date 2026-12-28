@@ -3,49 +3,48 @@
 from .browser_preview import PreviewSession, measure_page
 from .delivery_checks import collect_issues, pending_issues
 from .layout import ProjectLayout
-from .page_dependencies import asset_source_issues
-from .page_layouts import iter_layout_nodes, resolve_definition
+from .page_layouts import iter_layout_nodes
 from .projects import ProjectError, _identifier
 from .unity import _closure
-from .unity_geometry import check_static_sizes
-from .unity_recipes import recipe_layout
+from .unity_inputs import BuildInputs
 
 
-def _preview_issues(source, layout, preview, recipes, target):
+def _check_preview(inputs, key, target, *, control):
     issues = []
     try:
         # 正式计划可能已被配置或业务绑定提前拦截，利用本次试排继续核对实例的几何。
         skipped = any(item["code"] in {"config_missing", "unity_project", "binding_missing"}
                       for item in target["unity_issues"])
-        page = resolve_definition(source, layout, preview=preview, include_layout_tree=skipped)
+        page = inputs.resolve(key, control=control)
         if skipped:
             try:
-                check_static_sizes(source, recipes, page, preview=preview)
+                inputs.check_sizes(page)
             except (OSError, ValueError, RuntimeError) as error:
                 target["unity_issues"].append({"code": "static_geometry", "message": str(error)})
         assets = {node["asset_id"] for node in page["nodes"] if node["kind"] == "image"}
-        for key, issue in sorted(asset_source_issues(source, asset_ids=assets).items()):
-            issues.append({"code": "source_stale", "asset_id": key, "component_id": issue["component_id"],
-                           "message": f"资产 {key} 来源未就绪：{issue['action']}"})
+        for asset_id, issue in sorted(inputs.source_issues(assets).items()):
+            issues.append({"code": "source_stale", "asset_id": asset_id, "component_id": issue["component_id"],
+                           "message": f"资产 {asset_id} 来源未就绪：{issue['action']}"})
         if any(node["kind"] == "text" for node in page["nodes"]):
-            measure_page(page, preview=preview)
+            measure_page(page, preview=inputs.preview)
     except (OSError, ValueError, RuntimeError) as error:
         issues.append({"code": "layout_invalid", "message": str(error)})
-    return issues
+    target.update(preview_status="blocked" if issues else "ready", preview_issues=issues)
 
 
-def _plan_issues(builder, root, snapshot, control_ids, page_ids, idle_issue, plans):
+def _plan_issues(builder, inputs, control_ids, page_ids, idle_issue, plans, pending):
+    snapshot = inputs.snapshot
     issues = [idle_issue] if idle_issue else []
     try:
         # 只在内存里走正式计划的校验路径，不分配实际请求或发布记录。
-        plan = builder._request(root, snapshot, control_ids, page_ids, "plan", "0" * 32)
-        issues.extend(pending_issues(snapshot.layout, plan, snapshot.construction["recipes"]))
+        plan = builder._request(inputs, control_ids, page_ids, "plan", "0" * 32)
+        issues.extend(pending_issues(snapshot.layout, plan, snapshot.construction["recipes"], checked=pending))
         if plans is not None and not issues:
             target = plan["targets"][0]
             plans[target["kind"], target["id"]] = plan
     except (OSError, ValueError, RuntimeError) as error:
         try:
-            issues.extend(collect_issues(builder, root, snapshot, control_ids, page_ids))
+            issues.extend(collect_issues(builder, inputs, control_ids, page_ids))
         except (OSError, ValueError, RuntimeError) as diagnostic:
             issues.append({"code": "unity_check_failed", "message": str(diagnostic)})
         # 不同控件的同名节点可能触发同一条规则。只去掉正式计划已报告的重复消息。
@@ -139,11 +138,12 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
     if not ProjectLayout(root).project_file.is_file():
         raise ProjectError(f"找不到 SmartUI 项目文件：{root}")
 
-    with builder.projects._lock(root):
+    with builder.projects._lock(root), PreviewSession() as preview:
         snapshot = builder.unity._read(root)
+        inputs = BuildInputs(snapshot, preview)
         source, construction = snapshot.source, snapshot.construction
         catalog, recipes = snapshot.registry["controls"], construction["recipes"]
-        controls, pages, previews = {}, {}, []
+        controls, pages, pending = {}, {}, {}
         plans = {} if verify_request_ids else None
         idle_issue = None
         try:
@@ -151,22 +151,39 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
         except (OSError, ValueError, ProjectError) as error:
             idle_issue = {"code": "unity_operation_pending", "message": str(error)}
 
-        references = {key for key in control_ids if key in catalog and (
+        # 先检查使用方。依赖控件的文件已核对通过时，单独规划该控件可以沿用文件摘要。
+        for key in page_ids:
+            if key not in source["layouts"]:
+                pages[key] = _missing("page_missing", f"正式页面不存在：{key}", [])
+                continue
+            layout = source["layouts"][key]["definition"]
+            direct = {node["control_id"] for node in iter_layout_nodes(layout["nodes"]) if node["kind"] == "control"}
+            issues = _plan_issues(builder, inputs, [], [key], idle_issue, plans, pending)
+            dependencies = sorted(direct.union(_closure(direct & catalog.keys(), catalog)))
+            pages[key] = {"dependency_control_ids": dependencies,
+                          "unity_status": "blocked" if issues else "ready_to_plan", "unity_issues": issues}
+            _check_preview(inputs, key, pages[key], control=False)
+
+        control_dependencies = {key: [item for item in _closure([key], catalog) if item != key]
+                                for key in control_ids if key in catalog}
+        references = {key for key in control_dependencies if (
             recipes.get(key, {}).get("kind") == "external" or key not in recipes and catalog[key]["prefab"] is not None)}
-        if references:
-            file_issues = builder.unity._prefab_issues(snapshot, _closure(references, catalog))
+        required = set(references)
+        for key, dependencies in control_dependencies.items():
+            if key in references or key in recipes:
+                required.update(dependencies)
+        file_issues = builder.unity._prefab_issues(snapshot, required)
 
         for key in control_ids:
             if key not in catalog:
                 controls[key] = _missing("control_missing", f"控件不存在：{key}", []) | {"recipe_kind": None}
                 continue
             kind = recipes.get(key, {}).get("kind")
-            dependencies = [item for item in _closure([key], catalog) if item != key]
+            dependencies = control_dependencies[key]
             if kind is None:
                 result = _missing("missing_recipe", f"控件 {key} 尚无制作定义", dependencies)
             else:
                 result = {"dependency_control_ids": dependencies}
-                previews.append((result, recipe_layout(source["unity_controls"][key])))
             controls[key] = result
             result["recipe_kind"] = kind
             if key in references:
@@ -174,26 +191,11 @@ def check_delivery(builder, project_root, control_ids, page_ids, *, verify_reque
                 status = "external_reference" if kind == "external" else "registered_only"
                 result.update(unity_status="blocked" if issues else status, unity_issues=issues)
             elif kind is not None:
-                issues = _plan_issues(builder, root, snapshot, [key], [], idle_issue, plans)
+                issues = _plan_issues(builder, inputs, [key], [], idle_issue, plans, pending)
                 result.update(unity_status="blocked" if issues else "ready_to_plan", unity_issues=issues)
+            if kind is not None:
+                _check_preview(inputs, key, result, control=True)
 
-        for key in page_ids:
-            if key not in source["layouts"]:
-                pages[key] = _missing("page_missing", f"正式页面不存在：{key}", [])
-                continue
-            layout = source["layouts"][key]["definition"]
-            direct = {node["control_id"] for node in iter_layout_nodes(layout["nodes"]) if node["kind"] == "control"}
-            issues = _plan_issues(builder, root, snapshot, [], [key], idle_issue, plans)
-            dependencies = sorted(direct.union(_closure(direct & catalog.keys(), catalog)))
-            pages[key] = {"dependency_control_ids": dependencies,
-                          "unity_status": "blocked" if issues else "ready_to_plan", "unity_issues": issues}
-            previews.append((pages[key], layout))
-
-        # 正式计划会按需单独测量内容宽度。等它完成后再打开共享浏览器，避免嵌套 Playwright 会话。
-        with PreviewSession() as preview:
-            for result, layout in previews:
-                issues = _preview_issues(source, layout, preview, recipes, result)
-                result.update(preview_status="blocked" if issues else "ready", preview_issues=issues)
         verification_issues = _check_verifications(builder, root, verify_request_ids, plans, construction["bindings"],
                                                    controls, pages)
         return {"revision": snapshot.construction_revision, "source_revision": snapshot.source_revision,

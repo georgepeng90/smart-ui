@@ -183,14 +183,14 @@ def _preview_inputs(root, state, sources, stack):
 def _preflight(store, root, state, layouts, sources, geometry_changes, affected):
     issues = asset_source_issues(state)
     changed_images = sources.keys() | geometry_changes
-    verified_images = set()
+    image_checks = {}
     with PreviewSession() as preview, ExitStack() as stack:
         preview_state = _preview_inputs(root, state, sources, stack)
         for key in layouts:
             page = state["layouts"][key]
             try:
                 resolved = resolve_definition(preview_state, page["definition"], preview=preview,
-                                              verified_images=verified_images)
+                                              image_checks=image_checks)
                 require_current_page_sources(state, page, issues, preview_nodes=resolved["nodes"])
                 if any(node["kind"] == "text" for node in resolved["nodes"]):
                     measure_page(resolved, preview=preview)
@@ -209,7 +209,7 @@ def _preflight(store, root, state, layouts, sources, geometry_changes, affected)
                 # 共用图像的切片可能适合本批页面，却无法在其他页面的小尺寸实例上显示。
                 if used & geometry_changes:
                     try:
-                        resolve_definition(preview_state, definition, preview=preview, verified_images=verified_images)
+                        resolve_definition(preview_state, definition, preview=preview, image_checks=image_checks)
                     except (OSError, ValueError, RuntimeError) as error:
                         raise ProjectError(f"页面 {key} 无法使用更新后的图像几何：{error}") from error
     suggestions = store._repetitions.batch_suggestions(root, state, layouts.keys())

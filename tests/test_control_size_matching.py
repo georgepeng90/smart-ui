@@ -11,7 +11,8 @@ from smartui_mcp.control_repetitions import RepetitionIndex
 from smartui_mcp.page_layouts import validate_definition
 from smartui_mcp.projects import ProjectError
 from smartui_mcp.unity import UnityStore
-from smartui_mcp.unity_builds import UnityBuildStore, _flat_nodes
+from smartui_mcp.unity_builds import UnityBuildStore
+from smartui_mcp.unity_inputs import BuildInputs
 from smartui_mcp.unity_recipes import resolve_recipes
 from test_control_editing import _group, _versions
 from test_control_repetitions import _find, _pair, _state, _target
@@ -33,8 +34,8 @@ def test_find_and_replace_stretched_row_at_page_width(exported_project):
                     {"id": f"{key}.art", "kind": "image", "asset_id": "button", "width": "fill", "height": 12}]}
 
     save(store, context, [row("sample", 80)], width=160, unity_adaptation={"sample.art": anchor})
-    created = editor.extract(**_versions(editor, root), **_target("sample", "screen"), control_id="bar",
-                             parameters={}, size_range={"min_width": 64, "max_width": 144}, operation="apply")
+    editor.extract(**_versions(editor, root), **_target("sample", "screen"), control_id="bar",
+                   parameters={}, size_range={"min_width": 64, "max_width": 144}, operation="apply")
     saved = save(store, store.context(root), [row("wide", 120)], width=160, layout_id="first",
                  unity_adaptation={"wide.art": anchor, "wide": {"pivot": [0, 1]}})
     assert saved["reuse_suggestions"] == [
@@ -49,7 +50,9 @@ def test_find_and_replace_stretched_row_at_page_width(exported_project):
     assert page["nodes"] == [{"id": "wide", "kind": "control", "control_id": "bar", "width": 120,
                               "height": 12, "x": 4, "y": 2, "parameters": {}}]
     assert page["unity_adaptation"] == {"wide": {"pivot": [0, 1]}}
-    assert _flat_nodes(store.context(root)["data"], page, {"bar": created["recipe"]})[0]["width"] == 120
+    with store._lock(Path(root)):
+        inputs = BuildInputs(editor.builder.unity._read(Path(root)))
+        assert inputs.flat_nodes("first")[0]["width"] == 120
 
 
 def test_resized_absolute_child_must_still_pass_equivalence_before_writing(exported_project):

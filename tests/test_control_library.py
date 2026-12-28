@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PIL import Image
 import pytest
 
-from smartui_mcp import browser_preview, control_library, typography
+from smartui_mcp import browser_preview, control_library, image_assets, typography
 from smartui_mcp.projects import ProjectError, ProjectStore
 from smartui_mcp.unity import UnityStore
 from smartui_mcp.unity_builds import UnityBuildStore
@@ -88,7 +88,7 @@ def test_image_scope_and_direct_uses_without_repeated_page_scans(library, monkey
 
     scans, checked = [], []
     walk = control_library.iter_layout_nodes
-    verify = control_library.verify_image_record
+    verify = image_assets.verify_image_record
 
     def count_scans(nodes):
         if nodes[0]["id"] == "outer":
@@ -100,7 +100,7 @@ def test_image_scope_and_direct_uses_without_repeated_page_scans(library, monkey
         verify(record)
 
     monkeypatch.setattr(control_library, "iter_layout_nodes", count_scans)
-    monkeypatch.setattr(control_library, "verify_image_record", count_files)
+    monkeypatch.setattr(image_assets, "verify_image_record", count_files)
     result = store.search_reusable(root, "", image_scope="project")
     assert scans == ["page"]
     assert sorted(checked) == ["alternate", "primary"]

@@ -133,7 +133,7 @@ class ControlEditor:
 
             result = {}
             replacements = [None] * len(targets) if replace_source else []
-            verified_images, checked_sources = set(), set()
+            image_checks, checked_sources = {}, set()
             for layout_id, selected in pages.items():
                 page = source["layouts"].get(layout_id)
                 if page is None:
@@ -145,7 +145,7 @@ class ControlEditor:
                                                            control_id, controls=source["unity_controls"], **extraction)
                         if not replace_source:
                             input_layout = recipe_layout(recipe)
-                    before = resolve_definition(source, input_layout, preview=preview, verified_images=verified_images)
+                    before = resolve_definition(source, input_layout, preview=preview, image_checks=image_checks)
                     assets = {node["asset_id"] for node in before["nodes"] if node["kind"] == "image"} - checked_sources
                     if assets:
                         issues = asset_source_issues(source, asset_ids=assets)
@@ -157,7 +157,7 @@ class ControlEditor:
                     if replace_source:
                         _check_selection(page, selected, construction["bindings"].get(layout_id, {}), snapshot.effective)
                         self._replace_page(source, page, selected, control_id, replacements, before,
-                                           preview, verified_images)
+                                           preview, image_checks)
                 except (OSError, ValueError, ProjectError) as error:
                     raise ProjectError(f"页面 {layout_id} 的控件编辑失败：{error}") from error
 
@@ -181,7 +181,7 @@ class ControlEditor:
                     "replacements": replacements}
 
     @staticmethod
-    def _replace_page(source, page, selected, control_id, replacements, before, preview, verified_images):
+    def _replace_page(source, page, selected, control_id, replacements, before, preview, image_checks):
         item = source["unity_controls"][control_id]
         definition, changes = replace_groups(page["definition"], selected, control_id, item)
         node_map = {}
@@ -191,6 +191,6 @@ class ControlEditor:
             replacements[index] = {"layout_id": page["id"], "node_id": node_id,
                                    "instance": instance, "node_map": mapping}
         definition = validate_definition(**definition)
-        after = resolve_definition(source, definition, preview=preview, verified_images=verified_images)
+        after = resolve_definition(source, definition, preview=preview, image_checks=image_checks)
         _check_equivalence(page["id"], before, after, node_map, item)
         page.update(definition=definition, sha256=spec_sha256(definition))

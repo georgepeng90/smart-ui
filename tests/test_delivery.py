@@ -6,7 +6,7 @@ from unittest.mock import patch
 from PIL import Image
 import pytest
 
-from smartui_mcp import delivery
+from smartui_mcp import browser_preview, delivery, image_assets, page_layouts, unity
 from smartui_mcp.delivery import check_delivery
 from smartui_mcp.projects import ProjectError
 from smartui_mcp.unity import REGISTRY
@@ -60,6 +60,80 @@ def test_mixed_targets_are_checked_individually_under_one_lock_without_publicati
                for issue in screen["unity_issues"])
     assert len(screen["unity_issues"]) == len({issue["message"] for issue in screen["unity_issues"]})
     assert not cli.calls and snapshot(root) == before
+
+
+def test_shared_control_and_image_are_checked_once_per_delivery_with_independent_page_results(builder_project):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button")
+    create = prepare(builder, root, ["button"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    assert builder.execute(root, create["request_id"])["status"] == "completed"
+    context = store.context(root)
+    page_ids = ["button", "invalid", "other"]
+    for page_id in page_ids:
+        nodes = [control("tile", "button", x=0, y=0, width=18, height=12),
+                 image_node("Root" if page_id == "invalid" else "icon", x=24)]
+        context = save(store, context, nodes, layout_id=page_id)
+    image = Path(store.get_image(root, "button")["image"]["path"])
+
+    def check_once():
+        with (patch.object(image_assets, "_sha256", wraps=image_assets._sha256) as hashes,
+              patch.object(page_layouts, "arrange_definition", wraps=page_layouts.arrange_definition) as arrange):
+            report = check_delivery(builder, root, ["button"], page_ids)
+        hashes.assert_called_once_with(image)
+        assert arrange.call_count == 1 + len(page_ids)
+        return report
+
+    before = snapshot(root)
+    prefab = Path(root) / create["request"]["targets"][0]["path"]
+    with (expect_single_catalog_read(root, prefab, prefab.with_suffix(".prefab.meta")),
+          patch.object(unity, "verify_prefab", wraps=unity.verify_prefab) as verify):
+        report = check_once()
+    verify.assert_called_once()
+    assert snapshot(root) == before and len(cli.calls) == 1
+    pages = report["pages"]
+    for target in (report["controls"]["button"], pages["button"], pages["other"]):
+        assert target["unity_status"] == "ready_to_plan" and target["preview_status"] == "ready"
+    assert pages["invalid"]["preview_status"] == "ready" and pages["invalid"]["unity_status"] == "blocked"
+    assert [item["code"] for item in pages["invalid"]["unity_issues"]] == ["reserved_node"]
+
+    original = image.read_bytes()
+    image.write_bytes(b"changed")
+    changed = check_once()
+    for target in (changed["controls"]["button"], *changed["pages"].values()):
+        assert target["preview_status"] == target["unity_status"] == "blocked"
+        assert "SHA-256" in target["preview_issues"][0]["message"]
+        assert any(issue["code"] == "asset_file" and issue["asset_id"] == "button"
+                   for issue in target["unity_issues"])
+    assert [key for key, page in changed["pages"].items()
+            if any(issue["code"] == "reserved_node" for issue in page["unity_issues"])] == ["invalid"]
+    image.write_bytes(original)
+    assert check_once() == report
+
+
+def test_rebuildable_control_does_not_authorize_an_unverified_page_dependency(builder_project):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button")
+    save(store, store.context(root), [control("tile", "button", x=2, y=2, width=18, height=12)])
+
+    def check_blocked_page(code):
+        report = check_delivery(builder, root, ["button"], ["screen"])
+        assert report["controls"]["button"]["unity_status"] == "ready_to_plan"
+        page = report["pages"]["screen"]
+        assert page["preview_status"] == "ready" and page["unity_status"] == "blocked"
+        assert any(entry["code"] == code and entry["control_id"] == "button" for entry in page["unity_issues"])
+
+    check_blocked_page("not_registered")
+    create = prepare(builder, root, ["button"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    assert builder.execute(root, create["request_id"])["status"] == "completed"
+    assert check_delivery(builder, root, ["button"], ["screen"])["pages"]["screen"]["unity_status"] == "ready_to_plan"
+    prefab = Path(root) / create["request"]["targets"][0]["path"]
+    prefab.write_bytes(prefab.read_bytes() + b"\n# edited\n")
+    check_blocked_page("prefab_invalid")
+    prefab.unlink()
+    check_blocked_page("prefab_invalid")
+    assert len(cli.calls) == 1
 
 
 @pytest.mark.parametrize("controls,pages", [
@@ -235,9 +309,13 @@ def test_real_browser_measures_all_text_with_one_session_and_isolates_overflow(b
     drawing = recipe(text | {"width": "content", "wrap": False}) | {"height": 30, "root_layout": {"direction": "row"}}
     builder.define_recipe(root, builder.context(root)["revision"], "caption", drawing, definition())
     before = snapshot(root)
-    with patch.object(delivery, "measure_page", wraps=delivery.measure_page) as measure:
+    with (patch.object(delivery, "measure_page", wraps=delivery.measure_page) as measure,
+          patch.object(browser_preview, "measure_text_widths", wraps=browser_preview.measure_text_widths) as widths):
         report = check_delivery(builder, root, ["caption"], ["overflow", "fits"])
-    assert measure.call_count == 3 and len({call.kwargs["preview"] for call in measure.call_args_list}) == 1
+    widths.assert_called_once()
+    session = widths.call_args.kwargs["preview"]
+    assert session is not None and measure.call_count == 3
+    assert all(call.kwargs["preview"] is session for call in measure.call_args_list)
     assert report["controls"]["caption"]["preview_status"] == report["pages"]["fits"]["preview_status"] == "ready"
     overflow = report["pages"]["overflow"]
     assert overflow["preview_status"] == "blocked" and "超出文本框" in overflow["preview_issues"][0]["message"]
@@ -306,10 +384,11 @@ def test_verify_evidence_requires_current_target_inputs_and_an_intact_receipt(bu
     cli.callback = lambda _, path: write_result(path, prepared_result(path, ["verified"], write_files=False))
     request_id = verify["request_id"]
     assert builder.execute(root, request_id)["status"] == "completed"
-    save(store, store.context(root), [image_node()], layout_id="unrelated")
+    save(store, store.context(root), [image_node()], layout_id="button")
     before = snapshot(root)
-    report = check_delivery(builder, root, ["button"], [], verify_request_ids=[request_id, create["request_id"]])
+    report = check_delivery(builder, root, ["button"], ["button"], verify_request_ids=[request_id, create["request_id"]])
     assert report["controls"]["button"]["matched_verify_request_ids"] == [request_id]
+    assert "matched_verify_request_ids" not in report["pages"]["button"]
     assert [issue["request_id"] for issue in report["verification_issues"]] == [create["request_id"]]
     assert report["unity_execution"] == "not_performed" and snapshot(root) == before
     output.write_bytes(output.read_bytes() + b"\n")
@@ -326,13 +405,17 @@ def test_verify_evidence_requires_current_target_inputs_and_an_intact_receipt(bu
 def test_pending_writes_block_affected_targets_without_modifying_the_marker(builder_project, kind):
     root, store, builder, cli = builder_project
     define_image(builder, root, "button")
+    save(store, store.context(root), [image_node()])
+    clean = check_delivery(builder, root, ["button"], ["screen"])
+    assert clean["controls"]["button"]["unity_status"] == clean["pages"]["screen"]["unity_status"] == "ready_to_plan"
     marker = Path(root) / "smart-ui/unity/import-state" / kind / "button.json.pending"
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_bytes(b'{"path": "Assets/SmartUI/Controls/button.prefab", "before": {}}')
     before = snapshot(root)
-    report = check_delivery(builder, root, ["button"], [])
+    report = check_delivery(builder, root, ["button"], ["screen"])
     target = report["controls"]["button"]
     assert target["unity_status"] == "blocked" and target["unity_issues"][0]["code"] == "pending_write"
+    assert report["pages"]["screen"]["unity_issues"] == (target["unity_issues"] if kind == "sprites" else [])
     with pytest.raises(ProjectError, match="未完成的写入"):
         prepare(builder, root, ["button"])
     assert snapshot(root) == before and not cli.calls
@@ -366,8 +449,13 @@ def test_combined_receipt_remains_valid_for_the_control_whose_slots_did_not_chan
     assert [issue["id"] for issue in report["verification_issues"]] == ["one"]
 
 
-def test_early_binding_failure_still_checks_resizing_and_static_text(builder_project, typography_spec, label):
-    root, store, builder, _ = builder_project
+@pytest.mark.parametrize("configured", [False, True])
+def test_early_binding_failure_still_checks_resizing_and_static_text(exported_project, typography_spec, label, configured):
+    store, context = exported_project
+    root = context["project_root"]
+    builder = UnityBuildStore(unity.UnityStore(store))
+    if configured:
+        builder.configure(root, None, {"fonts": {}})
     typography_spec["styles"]["button-label"]["stroke"] = {"color": "#000000", "opacity": 1, "width": 1}
     context = store.update_typography(root, store.context(root)["revision"], typography_spec)
     declaration = definition(slots={"click": slot("event"), "art": slot("image")})
@@ -382,6 +470,7 @@ def test_early_binding_failure_still_checks_resizing_and_static_text(builder_pro
     entry = check_delivery(builder, root, [], ["screen"])["pages"]["screen"]
     assert entry["preview_status"] == "ready"
     codes = {issue["code"] for issue in entry["unity_issues"]}
+    assert ("config_missing" in codes) == (not configured)
     assert {"binding_missing", "font_mapping", "font_effects", "static_geometry", "not_registered"} <= codes
     assert "max_lines" not in codes
 

@@ -1,7 +1,7 @@
 """按公开目录查询控件和图素，仅对选中的控件实例执行页面试排。"""
 
 from .browser_preview import PreviewSession, measure_page
-from .image_assets import verify_image_record
+from .image_assets import verify_image_once
 from .layout_constraints import control_size_matches, control_size_range
 from .page_dependencies import asset_source_issues
 from .page_layouts import (image_geometry, iter_layout_nodes, iter_page_preview_nodes,
@@ -123,19 +123,21 @@ def _describe(source, key, entry, recipe, size, parameters):
             "preview_status": "not_checked"}
 
 
-def _asset_issues(source, asset_ids, *, verified=()):
+def _asset_issues(source, asset_ids, *, image_checks=None, sources=None):
     """按资产 ID 汇总文件和来源问题，复用试排已完成的文件核对。"""
     issues = {}
     if not asset_ids:
         return issues
-    sources = asset_source_issues(source, asset_ids=asset_ids)
+    if sources is None:
+        sources = asset_source_issues(source, asset_ids=asset_ids)
+    if image_checks is None:
+        image_checks = {}
     for key in sorted(asset_ids):
         file_issue = None
-        if key not in verified:
-            try:
-                verify_image_record(source["images"][key])
-            except (OSError, ValueError) as error:
-                file_issue = str(error)
+        try:
+            verify_image_once(key, source["images"][key], image_checks)
+        except ValueError as error:
+            file_issue = str(error)
         if file_issue or key in sources:
             issues[key] = {"file_issue": file_issue, "source_issue": sources.get(key)}
     return issues
@@ -189,7 +191,7 @@ def inspect_instance(source, key, entry, recipe, parameters, size):
     if missing:
         blockers.append({"code": "missing_parameters", "message": f"请显式提供必填参数：{'、'.join(missing)}"})
 
-    verified, measurements = set(), None
+    image_checks, displayed, measurements = {}, set(), None
     if not blockers:
         dimensions = size or result["design_size"]
         instance = {"id": "instance", "kind": "control", "control_id": key, "x": 0, "y": 0,
@@ -197,14 +199,14 @@ def inspect_instance(source, key, entry, recipe, parameters, size):
         try:
             layout = validate_definition(**dimensions, background="#000000", nodes=[instance])
             with PreviewSession() as preview:
-                resolved = resolve_definition(source, layout, preview=preview)
-                verified = {node["asset_id"] for node in resolved["nodes"] if node["kind"] == "image"}
+                resolved = resolve_definition(source, layout, preview=preview, image_checks=image_checks)
+                displayed = {node["asset_id"] for node in resolved["nodes"] if node["kind"] == "image"}
                 if any(node["kind"] == "text" for node in resolved["nodes"]):
                     measurements = measure_page(resolved, preview=preview)
         except (OSError, ValueError, RuntimeError) as error:
             blockers.append({"code": "layout_invalid", "message": f"控件 {key} 试排失败：{error}"})
-    issues = _asset_issues(source, result["dependencies"]["asset_ids"], verified=verified)
-    for asset_id in sorted(verified & issues.keys()):
+    issues = _asset_issues(source, result["dependencies"]["asset_ids"], image_checks=image_checks)
+    for asset_id in sorted(displayed & issues.keys()):
         issue = issues[asset_id]["source_issue"]
         blockers.append({"code": "source_stale", "asset_id": asset_id,
                          "message": f"资产 {asset_id} 来源未就绪：{issue['action']}"})

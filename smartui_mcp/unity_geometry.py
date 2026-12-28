@@ -1,10 +1,9 @@
 """核对浏览器重排后的实际图文矩形能否由嵌套 Prefab 的静态锚点得到。"""
 
 from .layout_constraints import Box, anchored_box, control_size_matches, control_size_range
-from .page_layouts import image_geometry, iter_layout_nodes, resolve_definition
+from .page_layouts import image_geometry, iter_layout_nodes
 from .projects import ProjectError
 from .slicing import image_patches
-from .unity_recipes import recipe_layout
 
 
 def _image_box(node, patches):
@@ -12,7 +11,7 @@ def _image_box(node, patches):
     return Box(node["x"] + dx, node["y"] + dy, *patches["image_size"])
 
 
-def _rectangles(resolved):
+def layout_rectangles(resolved):
     boxes = {group["id"]: Box(*group["box"]) for group in resolved.get("layout_groups", ())}
     for node in resolved["nodes"]:
         if node["kind"] == "image":
@@ -64,10 +63,9 @@ def _check_button_states(images, node, button, expected):
             raise ProjectError(f"{label} 的显示矩形或切片与正常状态不一致，Unity 切换状态时无法调整布局")
 
 
-def check_static_sizes(state, recipes, resolved, *, preview=None):
+def check_static_sizes(state, recipes, resolved, design_rectangles):
     """只为改过尺寸的控件解析一次设计尺寸，并按各实例的实际父级逐层核对。"""
     controls = state["unity_controls"]
-    references = {}
     actual = images_by_id = None
 
     def check(key, prefix, box):
@@ -87,12 +85,9 @@ def check_static_sizes(state, recipes, resolved, *, preview=None):
             raise ProjectError(f"外部控件 {key} 的实例 {prefix} 只支持设计尺寸 "
                                f"{item['width']}×{item['height']}，无法从预览定义验证已有预制体的内部锚点")
         if actual is None:
-            actual = _rectangles(resolved)
+            actual = layout_rectangles(resolved)
             images_by_id = {node["id"]: node for node in resolved["nodes"] if node["kind"] == "image"}
-        if key not in references:
-            design = resolve_definition(state, recipe_layout(item), preview=preview)
-            references[key] = _rectangles(design)
-        original = references[key]
+        original = design_rectangles(key)
 
         def visit(nodes, before, after):
             for node in nodes:

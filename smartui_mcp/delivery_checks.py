@@ -1,6 +1,5 @@
 """正式构建与只读检查共用的静态交付条件。"""
 
-from .control_library import _asset_issues
 from .page_layouts import image_geometry, iter_layout_nodes
 from .unity import _closure
 from .unity_recipes import recipe_resource_ids
@@ -109,20 +108,26 @@ def sprite_issues(key, asset):
         yield _issue("sprite_size", f"Unity Sprite {key} 的宽或高超过 16384 像素", asset_id=key)
 
 
-def pending_issues(layout, request, recipes):
+def pending_issues(layout, request, recipes, *, checked=None):
     """与 Editor 同步检查所选页面、控件和 Sprite 的未完成写入标记。"""
+    if checked is None:
+        checked = {}
     paths = {("page", item["id"]) for item in request["targets"] if item["kind"] == "page"}
     paths.update((recipes[key]["kind"], key) for key in request["controls"] if recipes[key]["kind"] != "external")
     paths.update(("sprites", key) for key in request["assets"])
     for kind, key in sorted(paths):
-        path = layout.persistent(f"unity/import-state/{kind}/{key}.json.pending")
-        if path.exists():
+        if (kind, key) not in checked:
+            path = layout.persistent(f"unity/import-state/{kind}/{key}.json.pending")
+            checked[kind, key] = path if path.exists() else None
+        path = checked[kind, key]
+        if path is not None:
             yield _issue("pending_write", f"Unity 资源 {kind}/{key} 有未完成的写入，请先核对原始记录：{path}",
                          kind=kind, id=key)
 
 
-def collect_issues(builder, root, snapshot, control_ids, page_ids):
+def collect_issues(builder, inputs, control_ids, page_ids):
     """正式请求被拒绝后，汇总同一目标其余可独立查明的问题。"""
+    snapshot = inputs.snapshot
     source, registry, construction = snapshot.source, snapshot.registry, snapshot.construction
     issues, assets, styles = [], set(), set()
     config = construction["config"]
@@ -185,7 +190,7 @@ def collect_issues(builder, root, snapshot, control_ids, page_ids):
         issues.append(_issue("asset_missing", f"接入资产不存在：{key}", asset_id=key))
     for key in sorted(assets & source["images"].keys()):
         issues.extend(sprite_issues(key, source["images"][key]))
-    for key, problems in _asset_issues(source, assets & source["images"].keys()).items():
+    for key, problems in inputs.asset_issues(assets & source["images"].keys()).items():
         if problems["source_issue"]:
             action = problems["source_issue"]["action"]
             issues.append(_issue("source_stale", f"接入资产 {key} 来源过期：{action}", asset_id=key))

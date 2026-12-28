@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from smartui_mcp import control_editing, page_layouts
+from smartui_mcp import control_editing, image_assets, page_layouts
 from smartui_mcp.control_editing import ControlEditor
 from smartui_mcp.layout import ProjectLayout
 from smartui_mcp.page_layouts import resolve_definition
@@ -165,10 +165,10 @@ def test_save_control_alone_then_replace_only_selected_groups_across_pages(scree
 
     targets = [_target("second"), _target("left", "other"), _target("first")]
     resolve = Mock(wraps=control_editing.resolve_definition)
-    verify = Mock(wraps=page_layouts.verify_image_record)
+    verify = Mock(wraps=image_assets.verify_image_record)
     expand = Mock(wraps=page_layouts.expand_preview_controls)
     monkeypatch.setattr(control_editing, "resolve_definition", resolve)
-    monkeypatch.setattr(page_layouts, "verify_image_record", verify)
+    monkeypatch.setattr(image_assets, "verify_image_record", verify)
     monkeypatch.setattr(page_layouts, "expand_preview_controls", expand)
     with expect_single_catalog_read(root):
         plan = editor.replace(**versions, control_id="tile", targets=targets)

@@ -155,6 +155,20 @@ def register_image_file(project_root: str, paths: dict, asset_id: str, name: str
                                   lambda: commit(result) if commit is not None else result)
 
 
+def verify_image_once(asset_id, record, checks):
+    """同一份制作资料中，每张图只读一次，所有引用方都能得到原始失败原因。"""
+    if asset_id in checks:
+        if checks[asset_id] is not None:
+            raise ValueError(checks[asset_id])
+        return
+    try:
+        verify_image_record(record)
+    except ValueError as error:
+        checks[asset_id] = str(error)
+        raise
+    checks[asset_id] = None
+
+
 def verify_image_record(record: dict) -> None:
     """核对文件摘要、实际格式、像素信息、来源和已声明的几何。"""
     if not isinstance(record, dict):

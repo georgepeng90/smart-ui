@@ -4,7 +4,9 @@ import pytest
 
 from smartui_mcp.page_layouts import validate_definition
 from smartui_mcp.projects import ProjectError
-from smartui_mcp.unity_builds import _flat_nodes
+from smartui_mcp.layout import ProjectLayout
+from smartui_mcp.unity import UnitySnapshot
+from smartui_mcp.unity_inputs import BuildInputs
 from smartui_mcp.unity_recipes import resolve_recipes
 from test_control_pages import control, fixed_layout
 from test_page_layouts import exported_project, image_node, project
@@ -25,7 +27,9 @@ def _check(context, catalog, recipes, width):
     state = context["data"]
     state["unity_controls"] = resolve_recipes(catalog, recipes, state)
     page = validate_definition(width, 20, "#000000", [_instance("top", width)])
-    return _flat_nodes(state, page, recipes)
+    state["layouts"]["screen"] = {"definition": page}
+    snapshot = UnitySnapshot(ProjectLayout(context["project_root"]), state, context["revision"], {"recipes": recipes}, None)
+    return BuildInputs(snapshot).flat_nodes("screen")
 
 
 def test_double_rounding_inside_unchanged_nested_prefab(exported_project):

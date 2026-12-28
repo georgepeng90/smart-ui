@@ -9,7 +9,7 @@ from unittest.mock import patch
 from PIL import Image
 import pytest
 
-from smartui_mcp import design_import, page_layouts
+from smartui_mcp import design_import, image_assets
 from smartui_mcp.design_import import import_design
 from smartui_mcp.projects import ProjectError, ProjectStore, _sha
 from smartui_mcp.unity import UnityStore
@@ -62,7 +62,7 @@ def test_import_and_registration_reject_nonportable_image_directories(draft, res
 def test_batch_shares_asset_verification_and_index_refresh_only_within_one_snapshot(draft):
     store, root, revision, image = draft
     layouts = {f"page{i}": _page() for i in range(12)}
-    with (patch.object(page_layouts, "verify_image_record", wraps=page_layouts.verify_image_record) as verify,
+    with (patch.object(image_assets, "verify_image_record", wraps=image_assets.verify_image_record) as verify,
           patch.object(store._repetitions, "_current", wraps=store._repetitions._current) as refresh):
         for count in (1, 2):
             result = import_design(store, root, revision, layouts, {"button": image})
