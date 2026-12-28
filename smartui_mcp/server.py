@@ -411,13 +411,14 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         expected_construction_revision: StrictStr | None, layout_id: StrictStr, node_id: StrictStr,
         control_id: StrictStr, parameters: dict[StrictStr, StrictStr],
         name: StrictStr | None = None, description: StrictStr = "", replace_source: StrictBool = True,
+        size_range: dict[str, Any] | None = None,
         operation: Literal["plan", "apply"] = "plan",
     ) -> Any:
-        """将页面分组提取为可复用控件。parameters 如 {"caption":"label.text","icon":"art.asset_id"}。默认预演，apply 保存。"""
+        """提取页面分组。parameters 如 {"caption":"label.text","icon":"art.asset_id"}。size_range 可覆盖原尺寸上下限，如 {"min_width":80,"max_width":240}。默认预演，apply 保存。"""
         return await asyncio.to_thread(
             control_editor.extract, project_root, expected_revision, expected_registry_revision,
             expected_construction_revision, layout_id, node_id, control_id, parameters,
-            name=name, description=description, replace_source=replace_source, operation=operation)
+            name=name, description=description, replace_source=replace_source, size_range=size_range, operation=operation)
 
     @server.tool()
     async def project_replace_with_control(
@@ -443,7 +444,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     @server.tool()
     async def project_preview_layout_variants(project_root: str, expected_revision: str, layout_id: StrictStr,
                                                variants: list[dict[str, Any]]) -> Any:
-        """批量预览不同尺寸、语言和状态。用 control_parameters 按实例 ID 覆盖公开参数，正式布局保持不变。"""
+        """批量预览不同尺寸、语言和状态。按实例 ID 指定 control_parameters、control_sizes 和 control_states（按钮状态），正式布局保持不变。"""
         from .page_variants import preview_layout_variants
 
         return await asyncio.to_thread(preview_layout_variants, projects, project_root, expected_revision,

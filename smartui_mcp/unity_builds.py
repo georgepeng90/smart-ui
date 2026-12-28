@@ -11,12 +11,14 @@ from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
 from .unity import UnityStore, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
 from .unity_contract import ControlDefinition, parse_model
+from .unity_geometry import check_static_sizes
 from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
 from .unity_recipes import recipe_layout, recipe_resource_ids
 
 
 CONSTRUCTION = "unity/construction.json"
 OPERATIONS = "unity/operations"
+BUILD_SCHEMA_VERSION = 3
 _RESULT_TARGET_STATES = {
     "plan": {"create", "update", "verify", "keep", "conflict"},
     "apply": {"created", "updated", "verified", "unchanged", "failed"},
@@ -153,7 +155,7 @@ def _check_static_overrides(item, overrides, owner):
                                "Unity 静态预制体无法随文字重排，请为可变文案设置固定宽度或 fill")
 
 
-def _flat_nodes(state, definition, *, control=False):
+def _flat_nodes(state, definition, recipes, *, control=False):
     from .page_layouts import iter_layout_nodes, resolve_definition
     identifiers = set()
     for node in iter_layout_nodes(definition["nodes"]):
@@ -169,6 +171,7 @@ def _flat_nodes(state, definition, *, control=False):
     resolved = resolve_definition(state, layout, include_layout_tree=True)
     if resolved.get("baseline_groups"):
         raise ProjectError("Unity 静态构建暂不支持基线排列")
+    check_static_sizes(state, recipes, resolved)
     result = []
     adaptation = resolved.get("unity_adaptation", {})
 
@@ -368,7 +371,7 @@ class UnityBuildStore:
         page_nodes, selected = {}, set(control_ids)
         for page_id in page_ids:
             self._bindings(source, registry, page_id, construction["bindings"].get(page_id, {}), require_complete=True)
-            page_nodes[page_id] = _flat_nodes(source, source["layouts"][page_id]["definition"])
+            page_nodes[page_id] = _flat_nodes(source, source["layouts"][page_id]["definition"], recipes)
             selected.update(node["control_id"] for node in page_nodes[page_id] if node["kind"] == "control")
         graph = {}
 
@@ -431,14 +434,15 @@ class UnityBuildStore:
             controls[key] = {"path": output, "guid": prefab["file"]["guid"] if prefab else None,
                              "sha256": prefab["file"]["sha256"] if prefab else None,
                              "meta_sha256": prefab["file"]["meta_sha256"] if prefab else None,
-                             "width": item["width"], "height": item["height"], "slots": item["slots"],
+                             "width": item["width"], "height": item["height"], "layout": item["layout"],
+                             "slots": item["slots"],
                              "parameters": item["parameters"], "slot_sources": prefab["slot_sources"] if prefab else {}}
             if key not in control_ids:
                 continue
             kind = recipe["kind"]
             if kind == "variant":
                 _check_static_overrides(resolved[effective[key]["base_control_id"]], recipe["overrides"], f"变体 {key}")
-            nodes = [] if kind == "variant" else _flat_nodes(source, item, control=True)
+            nodes = [] if kind == "variant" else _flat_nodes(source, item, recipes, control=True)
             target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
                       "base_control_id": effective[key]["base_control_id"], "nodes": nodes,
                       "overrides": deepcopy(recipe.get("overrides", [])), "slots": item["slots"], "button": recipe.get("button")}
@@ -540,7 +544,8 @@ class UnityBuildStore:
             target["expected"] = {"prefab_sha256": _file_hash(layout, target["path"]),
                                   "meta_sha256": _file_hash(layout, target["path"] + ".meta"),
                                   "baseline_sha256": _file_hash(layout, layout.persistent_relative(f"unity/import-state/{kind}/{key}.json"))}
-        return {"schema_version": 2, "request_id": request_id, "operation": operation, "project_id": source["project_id"],
+        return {"schema_version": BUILD_SCHEMA_VERSION, "request_id": request_id, "operation": operation,
+                "project_id": source["project_id"],
                 "data_root": layout.data_root, "project_file": layout.relative(layout.project_file),
                 "result_path": layout.persistent_relative(f"{OPERATIONS}/{request_id}/result.json"), "targets": targets,
                 "assets": assets, "fonts": fonts, "controls": controls}
@@ -569,11 +574,15 @@ class UnityBuildStore:
             request = json.loads(data)
             if not isinstance(request, dict):
                 raise ProjectError("Unity 请求必须是 JSON 对象")
-            if (type(request.get("schema_version")) is not int or request["schema_version"] != 2
-                    or request.get("data_root") != layout.data_root
+            if type(request.get("schema_version")) is not int or request["schema_version"] != BUILD_SCHEMA_VERSION:
+                guidance = ("请使用发起本次执行的工具版本核对原回执，不要重放构建"
+                            if record["status"] != "prepared" else "请按当前资料重新准备请求")
+                raise ProjectError(f"Unity 请求 {request_id} 的 schema_version 不匹配，"
+                                   f"当前要求 {BUILD_SCHEMA_VERSION}，{guidance}")
+            if (request.get("data_root") != layout.data_root
                     or request.get("project_file") != layout.relative(layout.project_file)
                     or request.get("result_path") != layout.persistent_relative(f"{OPERATIONS}/{request_id}/result.json")):
-                raise ProjectError("Unity 请求的 schema_version 或项目数据路径不一致")
+                raise ProjectError("Unity 请求的项目数据路径不一致")
             if (request["request_id"] != request_id or request["operation"] != record["operation"]
                     or _sha(data) != record["request_sha256"]):
                 raise ProjectError(f"执行请求身份或摘要不一致：{request_id}")
@@ -675,7 +684,7 @@ class UnityBuildStore:
                 data = path.read_bytes()
                 result = json.loads(data)
                 if (not isinstance(result, dict) or type(result.get("schema_version")) is not int
-                        or result["schema_version"] != 2 or result.get("request_id") != request_id
+                        or result["schema_version"] != BUILD_SCHEMA_VERSION or result.get("request_id") != request_id
                         or result.get("request_sha256") != record["request_sha256"]):
                     raise ProjectError("Unity 结果与本次请求的身份或摘要不符")
                 if result.get("status") not in ("success", "failed") or not isinstance(result.get("targets"), list):

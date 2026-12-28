@@ -109,8 +109,10 @@ def matches_unity_controls(state, record):
                for control_id, digest in record.get("control_dependencies", {}).items())
 
 
-def require_current_page_sources(state, page, asset_issues):
-    issues = page_source_issues(state, page["definition"]["nodes"], asset_issues)
+def require_current_page_sources(state, page, asset_issues, *, preview_nodes=None):
+    if preview_nodes is None:
+        preview_nodes = iter_page_preview_nodes(state, page["definition"]["nodes"])
+    issues = _preview_source_issues(state, preview_nodes, asset_issues)
     if issues:
         def describe(issue):
             asset = issue["asset_id"]

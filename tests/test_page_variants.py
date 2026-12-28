@@ -21,6 +21,7 @@ from test_page_layouts import (
 )
 from test_review_workflow import record_sample_run
 from test_unity import button_definition, persistent_files
+from test_unity_recipes import definition, slot
 
 
 def _read(path):
@@ -29,6 +30,11 @@ def _read(path):
 
 def _scene(identifier, width=96, height=60, **changes):
     return {"id": identifier, "width": width, "height": height, "texts": {}, **changes}
+
+
+def _assert_page_unchanged(store, saved):
+    root = saved["project_root"]
+    assert store.get_layout(root, "screen") == {key: saved[key] for key in ("project_root", "revision", "layout")}
 
 
 def test_variants_reflow_real_text_and_safe_region_across_viewports(typography_project, label):
@@ -75,7 +81,7 @@ def test_variants_reflow_real_text_and_safe_region_across_viewports(typography_p
             assert image.size == (scene["width"], scene["height"])
         assert hashlib.sha256(Path(scene["overview"]).read_bytes()).hexdigest() == report["files"]["overview"]["sha256"]
     assert project_bytes(saved) == before
-    assert store.get_layout(root, "screen") == saved
+    _assert_page_unchanged(store, saved)
     assert not store.context(root)["data"].get("page_builds", {})
 
 
@@ -96,7 +102,7 @@ def test_invalid_scene_preflights_before_rendering_and_render_failure_keeps_publ
         assert report["project_revision"] == revision
         assert Path(old["index"]).read_bytes() == index_before
         assert Path(old["report"]).read_bytes() == report_before
-        assert store.get_layout(root, "screen") == saved
+        _assert_page_unchanged(store, saved)
         return diagnostic
 
     preflight = failure(_scene("Replacement"), r"预检.*Replacement.*重复", "预检")
@@ -107,7 +113,7 @@ def test_invalid_scene_preflights_before_rendering_and_render_failure_keeps_publ
     assert (rendering / "current/scenes/replacement/overview.png").is_file()
 
 
-def _export_button_states(store, context):
+def _export_button_states(store, context, *, normal_mode="contain"):
     root = context["project_root"]
     component = context["data"]["components"]["sample"]
     sprite = {"x": 0, "y": 0, "width": 4, "height": 6, "basis": "状态列表每个图素占 4×6"}
@@ -125,7 +131,48 @@ def _export_button_states(store, context):
     normal = {**export_item(), "region": {"x": 0, "y": 0, "width": 4, "height": 6}, "geometry": geometry}
     pressed = {**normal, "asset_id": "button-pressed", "state": "pressed",
                "output_path": "smart-ui/exports/ui/button-pressed.png", "region": {**normal["region"], "x": 4}}
+    normal["geometry"] = {**geometry, "mode": normal_mode}
     return store.export_assets(root, drawn["revision"], "sample", [normal, pressed])
+
+
+def test_scene_renders_button_sprite_and_resized_instance_without_changing_page(project):
+    store, context = project
+    root = context["project_root"]
+    exported = _export_button_states(store, context)
+    public = definition(slots={"background": slot("image")}, states={"pressed": {"background": "button-pressed"}})
+    public["layout"]["max_width"] = 60
+    drawing = {"kind": "base", "width": 18, "height": 12,
+               "nodes": [image_node("bg", x=0, y=0)],
+               "unity_adaptation": {"bg": {"anchor_min": [0, 0], "anchor_max": [1, 1]}},
+               "slots": {"background": {"node_id": "bg", "component": "image"}},
+               "button": {"target_graphic": "bg", "states": {"pressed": "button-pressed"}}}
+    UnityBuildStore(UnityStore(store)).define_recipe(root, None, "action", drawing, public)
+    saved = save(store, exported, [control("buy", "action", x=0, y=0, width=18, height=12),
+                                   control("sell", "action", x=0, y=30, width=18, height=12)])
+    before = project_bytes(saved)
+    result = preview_layout_variants(store, root, saved["revision"], "screen", [
+        _scene("original", control_states={"buy": "normal"}),
+        _scene("wider", control_sizes={"buy": {"width": 60, "height": 24}}, control_states={"buy": "pressed"}),
+    ])
+    first, second = result["scenes"]
+    with Image.open(first["overview"]) as png:
+        assert png.getpixel((9, 6))[:3] == (170, 20, 20)
+    with Image.open(second["overview"]) as png:
+        assert png.getpixel((30, 12))[:3] == (20, 130, 30)
+        assert png.getpixel((9, 36))[:3] == (170, 20, 20)
+    report = _read(second["report"])
+    assert report["control_states"] == {"buy": "pressed"}
+    assert report["renderer"]["nodes"][0]["layout_box"] == [0, 0, 60, 24]
+    for overrides, match in [
+        ({"control_sizes": {"buy": {"width": 61}}}, "公开布局范围"),
+        ({"control_sizes": {"buy": {"width": True}}}, "control_sizes"),
+        ({"control_sizes": {"buy": {"x": 1}}}, "control_sizes"),
+        ({"control_states": {"buy": "disabled"}}, "未声明按钮状态"),
+        ({"control_states": {"buy/bg": "pressed"}}, "control_states"),
+    ]:
+        with pytest.raises(ProjectError, match=match):
+            preview_layout_variants(store, root, saved["revision"], "screen", [_scene("bad", **overrides)])
+    assert project_bytes(saved) == before and _read(second["report"]) == report
 
 
 def test_variants_compare_current_exported_states_and_select_locale_styles(typography_project, typography_spec, label):
@@ -159,7 +206,7 @@ def test_variants_compare_current_exported_states_and_select_locale_styles(typog
     assert locale_report["renderer"]["nodes"][1]["font_size"] == 16
     assert ({key for key in normal_report["resources"] if key.startswith("font-")} !=
             {key for key in locale_report["resources"] if key.startswith("font-")})
-    assert store.get_layout(root, "screen") == saved
+    _assert_page_unchanged(store, saved)
 
 
 @pytest.fixture
@@ -217,7 +264,7 @@ def test_variants_merge_public_parameters_per_instance_without_changing_the_page
             assert rgb.getpixel((22, 2)) == color
             assert rgb.getpixel((66, 2)) == (170, 20, 20)
     assert persistent_files(Path(root)) == before
-    assert store.get_layout(root, "screen") == saved
+    _assert_page_unchanged(store, saved)
 
 
 @pytest.mark.parametrize("override,match", [
@@ -240,7 +287,7 @@ def test_variant_rejects_invalid_control_overrides_before_publication(control_pa
             _scene("valid"), _scene("invalid", **override),
         ])
     assert not (Path(root) / ".smartui/previews/variants/screen").exists()
-    assert store.get_layout(root, "screen") == saved
+    _assert_page_unchanged(store, saved)
 
 
 def test_stale_control_image_override_keeps_the_last_published_scene(control_page):

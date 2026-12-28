@@ -21,9 +21,9 @@ description: 从已有页面识别和提取通用控件，为新页面选择、�
 
 保存后检查 `reuse_suggestions`。用 `project_find_repetitions(layout_id=..., node_id=...)` 对照相关位置。相同结构、翻译样例或不同图标都只能提供线索。以实际用途和后续是否应同步变化决定复用范围。只有外观共用时复用图素或文字角色即可。
 
-1. 已有合适控件时，优先使用它。否则选一个有代表性的分组，调用 [`project_extract_control`](../../docs/project-tools.md#从页面分组提取和替换控件)。按用途给控件和参数命名，例如 `{"caption":"buy-title.text","icon":"buy-icon.asset_id"}`。只公开确实需要变化的属性，保留其余默认值。
+1. 已有合适控件时，优先使用它。否则选一个有代表性的分组，调用 [`project_extract_control`](../../docs/project-tools.md#从页面分组提取和替换控件)。按用途给控件和参数命名，例如 `{"caption":"buy-title.text","icon":"buy-icon.asset_id"}`。只公开确实需要变化的属性，保留其余默认值。提取时默认沿用分组尺寸。确认底图可伸缩、文案留白足够，且内部锚点或排列能正确变化时，用 `size_range` 限定实际可用的宽高范围。
 2. 从 `project_search_reusable` 或 `project_inspect_control` 取 `source_revision`、`registry_revision`、`construction_revision`，分别传给 `expected_revision`、`expected_registry_revision`、`expected_construction_revision`。默认预演。核对内部路径、实例值和影响范围后，在任务授权内传 `operation="apply"`。保留原稿时用 `replace_source=false`。保存后用结果中的 `revision` 作为新的 `expected_revision`，另两个版本沿用同名字段。
 3. 现有页面需要一起调整时，用上次保存返回的三个版本和 `project_replace_with_control` 处理选中的分组，去掉已经替换的代表分组。未获授权的其他页面保持原样。无法无损替换时按报错核对差异，保留确有独立用途的分组。
-4. 回到[页面组合](../page-composition/SKILL.md)，用 `project_page_dependencies` 找到受影响的页面并重建。比较清晰度、位置、留白及长译文和换图场景。调整公共控件前先看使用位置，单页变化优先改实例参数。
+4. 回到[页面组合](../page-composition/SKILL.md)，用 `project_page_dependencies` 找到受影响的页面并重建。用 `project_preview_layout_variants` 比较最小和最大可用尺寸、长译文与换图，按钮还需对比已声明的交互状态。调整公共控件前先看使用位置，单页变化优先改实例参数。
 
 控件可以先用于页面预览。需要交付预制体时，再按 [Unity 接入](../unity-integration/SKILL.md) 核对槽位、资源、预制体引用和实际工程中的显示。

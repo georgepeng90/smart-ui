@@ -1,14 +1,15 @@
 """页面分组的局部定位、排列和对齐。"""
 
 from dataclasses import dataclass
+from math import floor
 
 
 @dataclass(frozen=True)
 class Box:
-    x: int
-    y: int
-    width: int
-    height: int
+    x: float
+    y: float
+    width: float
+    height: float
 
     def contains(self, other):
         return (self.x <= other.x and self.y <= other.y
@@ -17,6 +18,43 @@ class Box:
 
     def values(self):
         return [self.x, self.y, self.width, self.height]
+
+
+def control_size_matches(layout, width, height):
+    """检查控件实际宽高是否为正，且位于公开定义的闭区间内。"""
+    for axis, value in (("width", width), ("height", height)):
+        maximum = layout[f"max_{axis}"]
+        if value <= 0 or value < layout[f"min_{axis}"] or (maximum is not None and value > maximum):
+            return False
+    return True
+
+
+def control_size_range(layout):
+    """将控件的固定尺寸或各轴可用范围格式化为像素。"""
+    def describe(axis):
+        low, high = layout[f"min_{axis}"], layout[f"max_{axis}"]
+        if high is None:
+            return f"至少 {low:g}"
+        return f"{low:g}" if low == high else f"{low:g}～{high:g}"
+
+    width, height = describe("width"), describe("height")
+    if layout["min_width"] == layout["max_width"] and layout["min_height"] == layout["max_height"]:
+        return f"{width}×{height} 像素"
+    return f"宽 {width} 像素，高 {height} 像素"
+
+
+def anchored_box(box, settings, delta_width, delta_height):
+    """按 Unity 锚点和父级尺寸增量换算左上角矩形，保留小数像素。"""
+    low = settings.get("anchor_min", (0, 1))
+    high = settings.get("anchor_max", (0, 1))
+    return Box(box.x + delta_width * low[0], box.y + delta_height * (1 - high[1]),
+               box.width + delta_width * (high[0] - low[0]), box.height + delta_height * (high[1] - low[1]))
+
+
+def _pixel_box(box):
+    # 四条边分别取最近的整像素，半像素向右或向下取整。
+    x, y = floor(box.x + 0.5), floor(box.y + 0.5)
+    return Box(x, y, floor(box.x + box.width + 0.5) - x, floor(box.y + box.height + 0.5) - y)
 
 
 def validate_group_layout(layout, label):
@@ -68,7 +106,8 @@ def _inner_box(node, box):
     )
     inner = Box(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
     if min(inner.width, inner.height) < 1:
-        raise ValueError(f"分组 {node['id']} 的 padding 未留下可用内容区域")
+        raise ValueError(f"分组 {node['id']} 的尺寸为 {box.width}×{box.height}，padding 未留下可用内容区域"
+                         f"（剩余 {inner.width}×{inner.height}，宽高须为正）")
     return inner
 
 
@@ -105,9 +144,10 @@ def _share(pixels, slots, index):
     return whole + (index < remainder)
 
 
-def _flow_boxes(node, inner):
+def _flow_boxes(node, inner, delta):
     layout, children = node["layout"], node["children"]
     horizontal = layout["direction"] == "row"
+    main_delta, cross_delta = delta if horizontal else reversed(delta)
     main, cross = ("width", "height") if horizontal else ("height", "width")
     main_axis, cross_axis = ("x", "y") if horizontal else ("y", "x")
     available, cross_space = getattr(inner, main), getattr(inner, cross)
@@ -118,52 +158,66 @@ def _flow_boxes(node, inner):
     gap_count = len(children) - 1
     free = available - fixed - gap * gap_count
     if free < fill_count:
-        raise ValueError(f"分组 {node['id']} 的 {main} 无法容纳子节点尺寸及 gap")
+        raise ValueError(f"分组 {node['id']} 的 {main} 无法容纳子节点尺寸及 gap"
+                         f"（可用 {available} 像素，至少需要 {fixed + gap * gap_count + fill_count} 像素）")
     cursor = _aligned_start(0 if fill_count else free, justify)
     fills_used = 0
     for index, child in enumerate(children):
-        main_size = child[main]
+        main_size, main_change = child[main], 0
         if main_size == "fill":
             main_size = _share(free, fill_count, fills_used)
+            if main_delta and child["kind"] == "group":
+                # 多个 fill 分配余数时，各自得到的增量可能不同。
+                main_change = main_size - _share(free - main_delta, fill_count, fills_used)
             fills_used += 1
         cross_size = _size(child[cross], cross_space)
+        cross_change = cross_delta if child[cross] == "fill" else 0
         cross_start = _centered_start(child, cross_axis, cross_space - cross_size, align)
         if child.get("visual_offset", {}).get(main_axis, 0):
             raise ValueError(f"节点 {child['id']}.visual_offset.{main_axis} 不适用于排列轴")
         if horizontal:
-            yield Box(inner.x + cursor, inner.y + cross_start, main_size, cross_size)
+            yield child, Box(inner.x + cursor, inner.y + cross_start, main_size, cross_size), (main_change, cross_change)
         else:
-            yield Box(inner.x + cross_start, inner.y + cursor, cross_size, main_size)
+            yield child, Box(inner.x + cross_start, inner.y + cursor, cross_size, main_size), (cross_change, main_change)
         cursor += main_size + gap
         if not fill_count and justify == "space-between" and index < gap_count:
             cursor += _share(free, gap_count, index)
 
 
-def _group_boxes(node, inner):
+def _group_boxes(node, inner, delta, adaptation):
     layout = node["layout"]
     if layout["direction"] in ("row", "column"):
-        yield from _flow_boxes(node, inner)
+        yield from _flow_boxes(node, inner, delta)
         return
     for child in node["children"]:
         if layout["direction"] == "absolute":
-            yield Box(inner.x + child["x"], inner.y + child["y"], child["width"], child["height"])
+            box = Box(inner.x + child["x"], inner.y + child["y"], child["width"], child["height"])
+            if delta != (0, 0) and child["id"] in adaptation:
+                box = _pixel_box(anchored_box(box, adaptation[child["id"]], *delta))
+            change = (box.width - child["width"], box.height - child["height"])
         else:
             width, height = _size(child["width"], inner.width), _size(child["height"], inner.height)
             x = _centered_start(child, "x", inner.width - width, layout.get("justify", "start"))
             y = _centered_start(child, "y", inner.height - height, layout.get("align", "start"))
-            yield Box(inner.x + x, inner.y + y, width, height)
+            box = Box(inner.x + x, inner.y + y, width, height)
+            change = (delta[0] if child["width"] == "fill" else 0, delta[1] if child["height"] == "fill" else 0)
+        yield child, box, change
 
 
-def arrange_definition(definition, *, fixed_sizes=None, defer_content_width=False):
+def arrange_definition(definition, *, control_sizes=None, defer_content_width=False):
     """按绘制顺序排版。控件登记时可先按文字宽度下限检查静态尺寸。"""
     placed, groups, baseline_groups = [], [], []
-    fixed_sizes = fixed_sizes or {}
+    control_sizes = control_sizes or {}
+    adaptation = definition.get("unity_adaptation", {})
 
-    def place(node, box):
-        size = fixed_sizes.get(node["id"])
-        if size is not None and (box.width, box.height) != size:
-            raise ValueError(f"控件实例 {node['id']} 的布局尺寸 {box.width}×{box.height} "
-                             f"必须等于控件设计尺寸 {size[0]}×{size[1]}")
+    def place(node, box, delta=(0, 0)):
+        control = control_sizes.get(node["id"])
+        if control is not None:
+            if not control_size_matches(control["layout"], box.width, box.height):
+                raise ValueError(f"控件实例 {node['id']} 的布局尺寸 {box.width}×{box.height} "
+                                 f"超出公开布局范围（{control_size_range(control['layout'])}）")
+            # 嵌套控件以自身设计尺寸为基准，普通分组则沿用上一级排版分给它的增量。
+            delta = (box.width - control["width"], box.height - control["height"])
         if node["kind"] != "group":
             leaf = {key: value for key, value in node.items() if key != "visual_offset"}
             placed.append(dict(leaf, x=box.x, y=box.y, width=box.width, height=box.height))
@@ -191,13 +245,18 @@ def arrange_definition(definition, *, fixed_sizes=None, defer_content_width=Fals
             pending_row = layout["direction"] == "row"
             node = dict(node, children=[dict(child, width=1) if child["width"] == "content" else child
                                         for child in node["children"]])
-        for child, child_box in zip(node["children"], _group_boxes(node, inner), strict=True):
+        for child, child_box, change in _group_boxes(node, inner, delta, adaptation):
+            if min(child_box.width, child_box.height) < 1 and child["id"] not in control_sizes:
+                raise ValueError(f"节点 {child['id']} 按锚点调整后的尺寸 {child_box.width}×{child_box.height} 无效，"
+                                 f"宽高须为正且不得超出分组 {node['id']} 的内容区域 {inner.width}×{inner.height}")
             if not inner.contains(child_box):
-                raise ValueError(f"节点 {child['id']} 的布局内容区域超出分组 {node['id']} 的内边距边界")
+                raise ValueError(f"节点 {child['id']} 的布局内容区域 {child_box.width}×{child_box.height}"
+                                 f"（{child_box.x}, {child_box.y}）超出分组 {node['id']} 的内边距边界"
+                                 f" {inner.width}×{inner.height}（{inner.x}, {inner.y}）")
             if pending_row and child["width"] == "fill":
                 # 同一行剩余宽度取决于实测结果，先不据此核对控件尺寸或子树。
                 continue
-            place(child, child_box)
+            place(child, child_box, change)
 
     for node in definition["nodes"]:
         place(node, _root_box(definition, node))

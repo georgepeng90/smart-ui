@@ -23,6 +23,7 @@ def snapshot(root):
 
 def image_control(asset, *, required=False):
     public = definition(name="操作图标", description="用于主要操作", control_type="icon",
+                        layout={"min_width": 100, "max_width": 100, "min_height": 20, "max_height": 20},
                         slots={"art": slot("image")}, parameters={"picture": {
                             "slot_id": "art", "property": "asset_id", "value_type": "asset_id",
                             "required": required, "description": "替换图案"}})

@@ -4,7 +4,7 @@ from copy import deepcopy
 from graphlib import CycleError, TopologicalSorter
 
 from .component_usage import resolve_usage
-from .layout_constraints import arrange_definition
+from .layout_constraints import arrange_definition, control_size_matches, control_size_range
 from .page_layouts import _apply_component_padding, expand_preview_controls, iter_layout_nodes, validate_definition
 from .projects import ProjectError, _identifier, spec_sha256
 from .unity_contract import validate_catalog
@@ -244,10 +244,10 @@ def resolve_recipes(definitions, recipes, state):
                 nodes[node_id][property_name] = override["value"]
             _validate_nodes(item)
 
-        for axis in ("width", "height"):
-            minimum, maximum = (definition["layout"][f"{limit}_{axis}"] for limit in ("min", "max"))
-            if item[axis] < minimum or (maximum is not None and item[axis] > maximum):
-                raise ProjectError(f"控件 {control_id} 的制作尺寸 {axis} 超出公开布局范围")
+        item["layout"] = definition["layout"]
+        if not control_size_matches(item["layout"], item["width"], item["height"]):
+            raise ProjectError(f"控件 {control_id} 的制作尺寸 {item['width']}×{item['height']} "
+                               f"超出公开布局范围（{control_size_range(item['layout'])}）")
         _check_interface(control_id, definition, item, nodes)
         _check_sources(nodes.values(), images, styles, f"控件 {control_id}")
 
@@ -260,7 +260,7 @@ def resolve_recipes(definitions, recipes, state):
             preview = control_preview(resolved, node["control_id"], node["parameters"])
             _check_sources(iter_layout_nodes(preview["nodes"]), images, styles, f"控件 {control_id} 的嵌套节点 {node['id']}")
             dependencies.update(preview["dependencies"])
-        semantic = {**item, "layout": definition["layout"], "kind": recipe["kind"], "base_control_id": base_id}
+        semantic = {**item, "kind": recipe["kind"], "base_control_id": base_id}
         if base_id is not None:
             semantic["overrides"] = sorted(recipe["overrides"], key=lambda change: (change["node_id"], change["property"]))
         dependencies[control_id] = spec_sha256(semantic)
@@ -272,14 +272,13 @@ def resolve_recipes(definitions, recipes, state):
 def _check_control_layout(state, item):
     """登记时检查本控件的静态几何，不加载字体、图像或展开依赖控件。"""
     layout = deepcopy(recipe_layout(item))
-    usages, fixed_sizes = {}, {}
+    usages, control_sizes = {}, {}
     for node in iter_layout_nodes(layout["nodes"]):
         if node["kind"] == "group" and "component_id" in node:
             _apply_component_padding(state, node, usages)
         elif node["kind"] == "control":
-            nested = state["unity_controls"][node["control_id"]]
-            fixed_sizes[node["id"]] = (nested["width"], nested["height"])
-    _, groups, _ = arrange_definition(layout, fixed_sizes=fixed_sizes, defer_content_width=True)
+            control_sizes[node["id"]] = state["unity_controls"][node["control_id"]]
+    _, groups, _ = arrange_definition(layout, control_sizes=control_sizes, defer_content_width=True)
     for group in groups:
         if "component_id" in group:
             resolve_usage(state, group["component_id"], group["box"])
@@ -307,8 +306,8 @@ def validate_control_update(state, registry, recipes, control_id):
             raise ProjectError(f"控件修改使页面 {key} 无效：{error}") from error
 
 
-def control_preview(controls, control_id, parameters):
-    """应用当前实例的显式参数，保留内部控件引用供调用者展开。"""
+def control_preview(controls, control_id, parameters, *, button_state=None):
+    """应用实例参数和预览状态，保留内部控件引用供调用者展开。"""
     if control_id not in controls:
         raise ProjectError(f"控件 {control_id} 缺少制作定义")
     if not isinstance(parameters, dict):
@@ -327,8 +326,16 @@ def control_preview(controls, control_id, parameters):
     for parameter_id, parameter in item["parameters"].items():
         if parameter["required"] and parameter_id not in parameters:
             raise ProjectError(f"控件 {control_id} 缺少必需参数 {parameter_id}")
+    if button_state is not None:
+        button = item["button"]
+        if button is None:
+            raise ProjectError(f"控件 {control_id} 不是按钮，不能预览状态 {button_state!r}")
+        if button_state != "normal":
+            if not isinstance(button_state, str) or button_state not in button["states"]:
+                raise ProjectError(f"控件 {control_id} 未声明按钮状态 {button_state!r} 的图像")
+            index[button["target_graphic"]]["asset_id"] = button["states"][button_state]
     preview = {"width": item["width"], "height": item["height"], "nodes": nodes,
-               "dependencies": dict(item["dependencies"])}
+               "layout": dict(item["layout"]), "dependencies": dict(item["dependencies"])}
     preview.update({key: deepcopy(item[key]) for key in item.keys() & _LAYOUT_FIELDS})
     _validate_nodes(preview)
     # 直接子组的 canvas 指控件自身。嵌入页面后要使用控件局部坐标。

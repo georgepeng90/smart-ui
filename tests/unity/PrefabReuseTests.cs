@@ -29,6 +29,7 @@ namespace SmartUI.UGUI.Editor.Tests
                 tests.RejectsReceiptWithoutSchemaVersion,
                 tests.ImportsExistingOutputFoldersWithoutRenaming,
                 tests.ReusesSavedPrefabObjectsAndRestoresOnlyTheLocalOverride,
+                tests.ResizesNestedControlsWithinTheirPublicLayout,
                 tests.PreflightsVariantResizeAgainstItsCurrentBase,
                 tests.ReportsManagedPrefabChangesBeforeApplyingAnyTarget,
                 tests.RejectsReadOnlySpriteMetaBeforeAnImporterSettingsUpdate,
@@ -221,6 +222,123 @@ namespace SmartUI.UGUI.Editor.Tests
             Assert.That(replaced.Targets.Select(item => item.Status), Is.All.EqualTo("verified"));
             Assert.That(AssetDatabase.AssetPathToGUID(spritePath), Is.EqualTo(spriteGuid));
             Assert.That(replaced.Targets.Select(item => item.Sha256), Is.EqualTo(repeated.Targets.Select(item => item.Sha256)));
+        }
+
+        void ResizesNestedControlsWithinTheirPublicLayout()
+        {
+            var first = new Vector2(18.5f, 32.5f);
+            var second = new Vector2(48.5f, 16.5f);
+            var third = new Vector2(64, 40);
+            bool updateBase = false;
+            BuildResult Build(string operation, bool success = true) => Run(
+                operation,
+                updateBase,
+                pageOverride: false,
+                success: success,
+                sliced: true,
+                privateArtwork: true,
+                configure: Configure);
+
+            void Configure(BuildRequest request)
+            {
+                request.Controls[id + ".base"].Layout = new ControlLayout
+                {
+                    MinWidth = 18.5f, MaxWidth = 48.5f, MinHeight = 16.5f, MaxHeight = 32.5f
+                };
+                request.Controls[id + ".variant"].Layout = new ControlLayout
+                {
+                    MinWidth = 0, MinHeight = 0, MaxWidth = null, MaxHeight = null
+                };
+                var source = request.Targets[0];
+                source.DirectSha256 = new string(updateBase ? 'e' : 'd', 64);
+                var art = source.Nodes[0];
+                art.AnchorMin = new[] { 0f, 0f };
+                art.AnchorMax = new[] { 1f, 1f };
+                var decoration = source.Nodes[1];
+                decoration.X = decoration.Y = 4;
+                decoration.AnchorMin = decoration.AnchorMax = decoration.Pivot = new[] { 0.5f, 0.5f };
+
+                var page = request.Targets[2];
+                page.Width = 200;
+                page.Height = 48;
+                page.DirectSha256 = new string(first.x == 18.5f ? 'a' : 'b', 64);
+                var sizes = new[] { first, second, third };
+                for (int i = 0; i < sizes.Length; i++)
+                {
+                    page.Nodes[i].X = 60 * i;
+                    page.Nodes[i].Width = sizes[i].x;
+                    page.Nodes[i].Height = sizes[i].y;
+                }
+            }
+
+            void CheckSavedLayout()
+            {
+                var page = PrefabUtility.LoadPrefabContents(TargetPath("page"));
+                try
+                {
+                    Check("first", first);
+                    Check("second", second);
+                    Check("third", third);
+                }
+                finally { PrefabUtility.UnloadPrefabContents(page); }
+
+                void Check(string node, Vector2 size)
+                {
+                    var wrapper = (RectTransform)page.transform.Find(PrefabGraph.NodeName(node));
+                    var instance = (RectTransform)wrapper.Find(PrefabGraph.InstanceName(node));
+                    Assert.That(wrapper.rect.size, Is.EqualTo(size));
+                    Assert.That(instance.rect.size, Is.EqualTo(size));
+                    Assert.That(instance.localScale, Is.EqualTo(Vector3.one));
+                    var image = Art(page, node);
+                    Assert.That(image.type, Is.EqualTo(Image.Type.Sliced));
+                    Assert.That(image.rectTransform.anchorMin, Is.EqualTo(Vector2.zero));
+                    Assert.That(image.rectTransform.anchorMax, Is.EqualTo(Vector2.one));
+                    Assert.That(image.rectTransform.rect.size, Is.EqualTo(size));
+                    var decoration = (RectTransform)instance.Find(PrefabGraph.NodeName("decoration"));
+                    Assert.That(decoration.rect.size, Is.EqualTo(new Vector2(16, 16)));
+                    Assert.That((Vector2)decoration.localPosition, Is.EqualTo(instance.rect.center));
+                }
+            }
+
+            Assert.That(Build("plan").Targets.Select(item => item.Status), Is.All.EqualTo("create"));
+            var initial = Build("apply");
+            CheckSavedLayout();
+            var scene = SaveReferenceScene();
+            var instances = initial.Targets[2].Instances;
+            Assert.That(instances["first"]["background"].FileId, Is.EqualTo(instances["second"]["background"].FileId));
+            Assert.That(instances["first"]["background"].ScopeFileId, Is.Not.EqualTo(instances["second"]["background"].ScopeFileId));
+
+            first = new Vector2(40, 20);
+            updateBase = true;
+            var plan = Build("plan");
+            Assert.That(plan.Targets.Select(item => item.Status), Is.EqualTo(new[] { "update", "verify", "update" }));
+            Assert.That(BuildFiles.Snapshot(TargetPath("page")).Sha256, Is.EqualTo(initial.Targets[2].Sha256));
+            var updated = Build("apply");
+            Assert.That(updated.Targets.Select(item => item.Status), Is.EqualTo(new[] { "updated", "verified", "updated" }));
+            Assert.That(updated.Targets.Select(item => item.Guid), Is.EqualTo(initial.Targets.Select(item => item.Guid)));
+            Assert.That(BuildFiles.Serialize(updated.Targets[2].Instances), Is.EqualTo(BuildFiles.Serialize(instances)));
+            CheckSavedLayout();
+            AssertPage(
+                "normal",
+                "changed",
+                "alternate");
+            AssertSceneReferences(scene);
+            Assert.That(Build("verify").Targets.Select(item => item.Status), Is.All.EqualTo("verified"));
+            Assert.That(Build("plan").Targets.Select(item => item.Status), Is.All.EqualTo("keep"));
+
+            // A rejected page must also leave the pending source artwork change unapplied.
+            updateBase = false;
+            var before = updated.Targets.Select(item => BuildFiles.Serialize(TargetExpectation(item.Kind))).ToArray();
+            foreach (var size in new[] { new Vector2(18, 20), new Vector2(49, 20), new Vector2(40, 16), new Vector2(40, 33) })
+            {
+                first = size;
+                foreach (string operation in new[] { "plan", "apply" })
+                {
+                    var failed = Build(operation, false);
+                    Assert.That(failed.Error, Does.Contain("first").And.Contain(id + ".base").And.Contain("layout."));
+                    Assert.That(updated.Targets.Select(item => BuildFiles.Serialize(TargetExpectation(item.Kind))), Is.EqualTo(before));
+                }
+            }
         }
 
         void PreflightsVariantResizeAgainstItsCurrentBase()
@@ -702,9 +820,19 @@ namespace SmartUI.UGUI.Editor.Tests
             Assert.That(failed.Error, Does.Contain("registered component export"));
         }
 
-        BuildResult Run(string operation, bool updateBase, bool pageOverride, bool success = true, bool changedSource = false,
-            bool changedBorder = false, bool sliced = false, bool adoptMatching = false, bool resized = false,
-            bool privateArtwork = false, ImageAsset directExport = null)
+        BuildResult Run(
+            string operation,
+            bool updateBase,
+            bool pageOverride,
+            bool success = true,
+            bool changedSource = false,
+            bool changedBorder = false,
+            bool sliced = false,
+            bool adoptMatching = false,
+            bool resized = false,
+            bool privateArtwork = false,
+            ImageAsset directExport = null,
+            Action<BuildRequest> configure = null)
         {
             var requestId = Guid.NewGuid().ToString("N");
             string directory = OperationDirectory(requestId);
@@ -719,10 +847,14 @@ namespace SmartUI.UGUI.Editor.Tests
             {
                 ["art"] = new Parameter { SlotId = "background", Property = "asset_id", ValueType = "asset_id" }
             };
+            ControlLayout FixedLayout(float width, float height) => new()
+            {
+                MinWidth = width, MaxWidth = width, MinHeight = height, MaxHeight = height
+            };
             Control ControlMapping(string kind) => new()
             {
                 Path = TargetPath(kind), Slots = slots, Width = 24, Height = 24, Parameters = parameters,
-                SlotSources = new Dictionary<string, SlotSource>()
+                Layout = FixedLayout(24, 24), SlotSources = new Dictionary<string, SlotSource>()
             };
             var normal = id + (updateBase ? ".changed" : ".normal");
             Node Instance(string nodeId, string control, float x, bool explicitArt) => new()
@@ -767,6 +899,7 @@ namespace SmartUI.UGUI.Editor.Tests
                 {
                     control.Width = 32;
                     control.Height = 28;
+                    control.Layout = FixedLayout(control.Width, control.Height);
                 }
                 main.Width = variant.Width = 32;
                 main.Height = variant.Height = 28;
@@ -785,6 +918,7 @@ namespace SmartUI.UGUI.Editor.Tests
                     ["borders"] = new JObject { ["left"] = 2, ["top"] = 2, ["right"] = 2, ["bottom"] = 2 }
                 };
             }
+            configure?.Invoke(request);
             BuildFiles.Write(requestPath, request);
             var receipt = JObject.FromObject(PrefabBuild.Execute(requestPath));
             Assert.That((string)receipt["request_id"], Is.EqualTo(requestId));

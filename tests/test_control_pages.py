@@ -26,13 +26,17 @@ def control(instance_id, control_id="button.primary", **fields):
             "width": 44, "height": 34, "parameters": {}, **fields}
 
 
+def fixed_layout(width, height):
+    return {"min_width": width, "max_width": width, "min_height": height, "max_height": height}
+
+
 @pytest.fixture
 def control_state(typography_project, label):
     _, context = typography_project
     state = context["data"]
     state["unity_controls"] = {
         "button.primary": {
-            "width": 44, "height": 34,
+            "width": 44, "height": 34, "layout": fixed_layout(44, 34), "button": None,
             "nodes": [
                 image_node("background", x=0, y=0, width=44, height=34),
                 {**label, "x": 0, "y": 2, "width": 44, "wrap": False, "text": "A"},
@@ -72,6 +76,7 @@ def test_nested_control_uses_instance_namespace_and_transitive_snapshot_dependen
     root, state = control_state
     dependencies = {"button.primary": "1" * 64, "card.actions": "2" * 64}
     state["unity_controls"]["card.actions"] = {
+        "layout": fixed_layout(48, 38), "button": None,
         "width": 48, "height": 38, "nodes": [control("button", x=2, y=2, parameters={"caption": "A A"})],
         "slots": {}, "parameters": {}, "dependencies": dependencies,
     }
@@ -95,6 +100,7 @@ def test_canvas_child_fills_only_its_control_and_overlap_rules_stay_local(contro
     state["unity_controls"]["button.primary"].update(
         root_layout={"direction": "absolute"}, allow_overlap=[["background", "label"]])
     state["unity_controls"]["card"] = {
+        "layout": fixed_layout(48, 38), "button": None,
         "width": 48, "height": 38, "slots": {}, "parameters": {}, "dependencies": {"card": "2" * 64},
         "nodes": [{"id": "surface", "kind": "group", "region": "canvas",
                    "layout": {"direction": "absolute"}, "children": [control("button", x=2, y=2)]}],
@@ -131,6 +137,7 @@ def test_control_preserves_group_arrangement_and_instance_placement(control_stat
     else:
         children[1]["width"] = "fill"
     state["unity_controls"]["pair"] = {
+        "layout": fixed_layout(44, 34), "button": None,
         "width": 44, "height": 34, "root_layout": layout, "nodes": children,
         "slots": {}, "parameters": {}, "dependencies": {"pair": "a" * 64},
     }
@@ -202,7 +209,7 @@ def test_control_images_participate_in_current_export_checks(control_state):
     assert page_source_issues(state, [control("accept", x=0, y=0)], {"button": issue}) == [issue]
 
 
-def test_control_requires_declared_design_size_and_keeps_business_bindings_separate(control_state):
+def test_fixed_control_honors_its_size_range_and_keeps_business_bindings_separate(control_state):
     _, state = control_state
     with pytest.raises(ValueError, match="accept.*bindings"):
         validate_definition(64, 48, "#123456", [control("accept", x=0, y=0, bindings={})])
@@ -238,7 +245,10 @@ def test_change_button_size_then_adjust_its_page_without_removing_the_instance(p
     store, saved, builder, construction, recipe = page_with_button
     root = saved["project_root"]
     built = store.build_layout(root, saved["revision"], "screen")
-    builder.define_recipe(root, construction["revision"], "button.primary", recipe | {"width": 46})
+    registry = builder.unity.context(root)
+    definition = registry["controls"]["button.primary"]["definition"] | {"layout": fixed_layout(46, 34)}
+    builder.define_recipe(root, construction["revision"], "button.primary", recipe | {"width": 46},
+                          definition=definition, expected_registry_revision=registry["revision"])
     assert store.page_dependencies(root)["pages"]["screen"]["stale_reasons"] == ["unity_controls_changed"]
     with pytest.raises(ValueError, match="accept.*44×34.*46×34"):
         store.build_layout(root, built["revision"], "screen")
@@ -246,6 +256,29 @@ def test_change_button_size_then_adjust_its_page_without_removing_the_instance(p
         save(store, built, [control("accept", x=2, y=2)])
     updated = save(store, built, [control("accept", x=2, y=2, width=46)])
     assert store.build_layout(root, updated["revision"], "screen")["is_current"]
+
+
+def test_rebuild_reuses_the_instance_size_when_the_new_design_still_allows_it(page_with_button):
+    store, saved, builder, construction, recipe = page_with_button
+    root = saved["project_root"]
+    built = store.build_layout(root, saved["revision"], "screen")
+    verify_build(built["page_build"])
+    recipe.update(width=50, unity_adaptation={
+        "background": {"anchor_min": [0, 0], "anchor_max": [1, 1]},
+        "label": {"anchor_min": [0.5, 0.5], "anchor_max": [0.5, 0.5]},
+    })
+    recipe["nodes"][0].update(width=50)
+    recipe["nodes"][1].update(x=3)
+    builder.define_recipe(root, construction["revision"], "button.primary", recipe)
+    assert not store.get_page_build(root, "screen")["is_current"]
+    rebuilt = store.build_layout(root, built["revision"], "screen")
+    assert rebuilt["is_current"]
+    assert store.get_layout(root, "screen")["layout"] == saved["layout"]
+    assert rebuilt["page_build"]["control_dependencies"] != built["page_build"]["control_dependencies"]
+    verify_build(rebuilt["page_build"])
+    assert rebuilt["page_build"]["files"]["overview"]["sha256"] == built["page_build"]["files"]["overview"]["sha256"]
+    for build in (built, rebuilt):
+        assert [(node["x"], node["width"]) for node in build["page_build"]["nodes"]] == [(2, 44), (2, 44)]
 
 
 def test_registration_rejects_invalid_geometry_and_usage_without_loading_files(page_with_button, project_font, usage):

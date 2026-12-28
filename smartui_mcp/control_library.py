@@ -2,6 +2,7 @@
 
 from .browser_preview import PreviewSession, measure_page
 from .image_assets import verify_image_record
+from .layout_constraints import control_size_matches, control_size_range
 from .page_dependencies import asset_source_issues
 from .page_layouts import (image_geometry, iter_layout_nodes, iter_page_preview_nodes,
                            resolve_definition, validate_definition)
@@ -115,7 +116,8 @@ def _describe(source, key, entry, recipe, size, parameters):
     return {**entry, "preview_path": preview["path"] if preview else None,
             "recipe_status": "resolved" if item is not None else "missing",
             "recipe_kind": recipe["kind"] if recipe is not None else None,
-            "design_size": design_size, "size_match": size == design_size if size and design_size else None,
+            "design_size": design_size,
+            "size_match": control_size_matches(item["layout"], **size) if size and item else None,
             "required_parameters": sorted(name for name, field in definition["parameters"].items() if field["required"]),
             "parameter_defaults": defaults, "dependencies": _dependencies(source, key, definition, parameters),
             "preview_status": "not_checked"}
@@ -184,18 +186,18 @@ def inspect_instance(source, key, entry, recipe, parameters, size):
         # 示例显式列出缺少的必填参数，试排仍要求调用者自己提供。
         examples = {name: result["parameter_defaults"][name] for name in missing}
         instance = {"id": "instance", "kind": "control", "control_id": key, "x": 0, "y": 0,
-                    **result["design_size"], "parameters": examples | parameters}
+                    **(size or result["design_size"]), "parameters": examples | parameters}
         if result["size_match"] is False:
             blockers.append({"code": "size_mismatch",
-                             "message": f"请求尺寸 {size['width']}×{size['height']} 与控件 {key} 的固定设计尺寸 "
-                                        f"{item['width']}×{item['height']} 不一致，请按设计尺寸使用"})
+                             "message": f"请求尺寸 {size['width']}×{size['height']} 超出控件 {key} 的公开尺寸范围"
+                                        f"（{control_size_range(item['layout'])}）"})
     if missing:
         blockers.append({"code": "missing_parameters", "message": f"请显式提供必填参数：{'、'.join(missing)}"})
 
     verified, measurements = set(), None
     if not blockers:
         try:
-            layout = validate_definition(**result["design_size"], background="#000000", nodes=[instance])
+            layout = validate_definition(**(size or result["design_size"]), background="#000000", nodes=[instance])
             with PreviewSession() as preview:
                 resolved = resolve_definition(source, layout, preview=preview)
                 verified = {node["asset_id"] for node in resolved["nodes"] if node["kind"] == "image"}

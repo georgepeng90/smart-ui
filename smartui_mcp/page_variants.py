@@ -24,6 +24,8 @@ _NODE_OVERRIDES = {
     "text_styles": ("text", "text_style_id", "文字节点"),
     "images": ("image", "asset_id", "图像节点"),
     "control_parameters": ("control", "parameters", "控件实例"),
+    "control_sizes": ("control", "size", "控件实例"),
+    "control_states": ("control", "state", "控件实例"),
 }
 
 
@@ -40,6 +42,15 @@ def _apply_node_overrides(nodes, overrides, field):
         node = nodes.get(node_id)
         if node is None or node["kind"] != kind:
             raise ValueError(f"{field}.{node_id} 必须引用正式布局中的{name}")
+        if target == "size":
+            if (not isinstance(value, dict) or not value or value.keys() - {"width", "height"}
+                    or any(type(length) is not int or length < 1 for length in value.values())):
+                raise ValueError(f"{field}.{node_id} 只能指定正整数 width 或 height，至少提供一项")
+            node.update(value)
+            continue
+        if target == "state":
+            _identifier(value, f"{field}.{node_id}")
+            continue
         if target == "parameters":
             if not isinstance(value, dict):
                 raise ValueError(f"{field}.{node_id} 必须是按公开参数 ID 组织的对象")
@@ -139,13 +150,14 @@ def preview_layout_variants(store, project_root, expected_revision, layout_id, v
                 if isinstance(variant, dict) and isinstance(variant.get("id"), str):
                     label += f" ({variant['id']})"
                 definition = _variant_definition(page["definition"], variant, identifiers)
-                resolved = resolve_definition(state, definition, preview=preview)
-                require_current_page_sources(state, {"id": layout_id, "definition": definition}, source_issues)
-                prepared.append((variant["id"], definition, resolved, _scene_resources(root, resolved)))
+                states = variant.get("control_states", {})
+                resolved = resolve_definition(state, definition, preview=preview, control_states=states)
+                require_current_page_sources(state, page, source_issues, preview_nodes=resolved["nodes"])
+                prepared.append((variant["id"], definition, states, resolved, _scene_resources(root, resolved)))
 
             phase = "渲染"
             scenes, results = [], []
-            for identifier, definition, resolved, resources in prepared:
+            for identifier, definition, states, resolved, resources in prepared:
                 label = identifier
                 relative = Path("scenes") / identifier
                 output = staging / relative
@@ -154,6 +166,8 @@ def preview_layout_variants(store, project_root, expected_revision, layout_id, v
                          for kind in ("html", "overview")}
                 report = {**base, "id": identifier, "definition": definition, "resources": resources,
                           "renderer": rendered["renderer"], "files": files}
+                if states:
+                    report["control_states"] = states
                 if "control_dependencies" in resolved:
                     report["control_dependencies"] = resolved["control_dependencies"]
                 _write_json(output / "report.json", report)

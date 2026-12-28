@@ -69,7 +69,7 @@ def _expose_parameters(parameters, nodes, definition, recipe):
         recipe["slots"][key] = {"node_id": node["id"], "component": kind}
 
 
-def extract_group(layout, node_id, control_id, parameters, *, name=None, description="", controls=None):
+def extract_group(layout, node_id, control_id, parameters, *, name=None, description="", controls=None, size_range=None):
     """保留内部节点的原值作为默认值，只有显式指定的文字和图像可由实例覆盖。"""
     _identifier(control_id, "控件 ID")
     group = _fixed_groups(layout, [node_id])[node_id]
@@ -104,6 +104,10 @@ def extract_group(layout, node_id, control_id, parameters, *, name=None, descrip
         "layout": {f"{limit}_{axis}": group[axis] for limit in ("min", "max") for axis in ("width", "height")},
         "slots": {}, "parameters": {}, "states": {},
     }
+    if size_range is not None:
+        if not isinstance(size_range, dict):
+            raise ProjectError("size_range 必须是按宽高上下限组织的对象")
+        definition["layout"].update(size_range)
     recipe = {
         "kind": "base", "width": group["width"], "height": group["height"], "root_layout": group["layout"],
         "nodes": children, "slots": {}, "button": None,

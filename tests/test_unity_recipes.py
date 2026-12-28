@@ -83,6 +83,48 @@ def test_resolves_nested_variant_and_applies_preview_parameters(button_inputs):
     assert recipes == before
 
 
+def test_variant_exposes_its_own_size_limits_and_tracks_only_relevant_changes(button_inputs):
+    definitions, recipes, state = button_inputs
+    fixed = {"min_width": 100, "max_width": 100, "min_height": 20, "max_height": 20}
+    limits = {"min_width": 60, "max_width": None, "min_height": 10, "max_height": 28}
+    definitions["button"]["layout"] = fixed
+    definitions["alt"]["layout"] = limits
+    resolved = resolve_recipes(definitions, recipes, state)
+    assert resolved["button"]["layout"] == fixed
+    assert resolved["alt"]["layout"] == limits
+    preview = control_preview(resolved, "alt", {"caption": "实例"})
+    assert preview["layout"] == limits
+    preview["layout"]["min_width"] = 1
+    assert resolved["alt"]["layout"]["min_width"] == 60
+    limits["max_width"] = 200
+    updated = resolve_recipes(definitions, recipes, state)
+    assert updated["button"] == resolved["button"]
+    assert updated["wrapper"]["dependencies"]["alt"] != resolved["wrapper"]["dependencies"]["alt"]
+
+
+def test_preview_button_state_preserves_the_effective_normal_asset_and_is_local(button_inputs):
+    definitions, recipes, state = button_inputs
+    definitions["button"]["parameters"]["graphic"] = {
+        "slot_id": "background", "property": "asset_id", "value_type": "asset_id",
+        "required": False, "description": "",
+    }
+    controls = resolve_recipes(definitions, recipes, state)
+    before = deepcopy(controls)
+    params = {"caption": "实例"}
+    assert control_preview(controls, "alt", params, button_state="normal")["nodes"][0]["asset_id"] == "alt"
+    params["graphic"] = "bg"
+    normal = control_preview(controls, "alt", params, button_state="normal")
+    pressed = control_preview(controls, "alt", params, button_state="pressed")
+    assert normal["nodes"][0]["asset_id"] == "bg"
+    assert pressed["nodes"][0]["asset_id"] == "pressed"
+    assert pressed["nodes"][1]["text"] == "实例"
+    assert controls == before
+    with pytest.raises(ProjectError, match="alt.*未声明.*disabled"):
+        control_preview(controls, "alt", params, button_state="disabled")
+    with pytest.raises(ProjectError, match="wrapper.*不是按钮.*normal"):
+        control_preview(controls, "wrapper", {}, button_state="normal")
+
+
 def test_variant_inherits_root_layout_and_adaptation_through_nested_dependencies(button_inputs):
     definitions, recipes, state = button_inputs
     button = recipes["button"]

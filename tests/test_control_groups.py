@@ -103,7 +103,7 @@ def test_replace_other_group_preserves_order_local_coordinates_and_nested_instan
 
     def placed(definition):
         preview = expand_preview_controls(state, definition["nodes"])
-        return arrange_definition(definition | {"nodes": preview.nodes}, fixed_sizes=preview.fixed_sizes)[0]
+        return arrange_definition(definition | {"nodes": preview.nodes}, control_sizes=preview.control_sizes)[0]
 
     expected = placed(page)
     for node in expected:

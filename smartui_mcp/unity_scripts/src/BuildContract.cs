@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 // The request fields are assigned by the JSON deserializer.
@@ -67,10 +68,19 @@ namespace SmartUI.UGUI.Editor
         public long FileId;
     }
 
+    internal sealed class ControlLayout
+    {
+        [JsonProperty(Required = Required.Always)]
+        public float MinWidth, MinHeight;
+        [JsonProperty(Required = Required.AllowNull)]
+        public float? MaxWidth, MaxHeight;
+    }
+
     internal sealed class Control
     {
         public string Path, Guid, Sha256, MetaSha256;
         public float Width, Height;
+        public ControlLayout Layout;
         public Dictionary<string, Slot> Slots;
         public Dictionary<string, SlotSource> SlotSources;
         public Dictionary<string, Parameter> Parameters;

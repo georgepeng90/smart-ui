@@ -14,7 +14,7 @@ namespace SmartUI.UGUI.Editor
 {
     public static class PrefabBuild
     {
-        internal const int SchemaVersion = 2;
+        internal const int SchemaVersion = 3;
 
         public static object Execute(string requestPath)
         {
@@ -190,6 +190,13 @@ namespace SmartUI.UGUI.Editor
                 PrefabAssets.RequireAssetPath(control.Path, true);
                 if (control.Slots == null || control.SlotSources == null || control.Parameters == null)
                     throw new InvalidOperationException($"'{pair.Key}' has an incomplete control mapping.");
+                if (control.Layout == null)
+                    throw new InvalidOperationException($"'{pair.Key}' is missing its public layout.");
+                RequireControlSize(
+                    $"'{pair.Key}' design",
+                    control.Layout,
+                    control.Width,
+                    control.Height);
                 if (control.Guid != null)
                 {
                     var asset = PrefabAssets.RequirePrefab(control.Path, control.Guid);
@@ -211,8 +218,12 @@ namespace SmartUI.UGUI.Editor
                     !paths.Add(target.Path) || target.Nodes == null || target.Overrides == null || target.Slots == null ||
                     target.Expected == null || !Positive(target.Width) || !Positive(target.Height))
                     throw new InvalidOperationException($"'{target.Id}' has an invalid or duplicate target declaration.");
-                if (target.Kind != "page" && request.Controls[target.Id].Path != target.Path)
-                    throw new InvalidOperationException($"'{target.Id}' does not match its control mapping path.");
+                if (target.Kind != "page")
+                {
+                    var control = request.Controls[target.Id];
+                    if (control.Path != target.Path || control.Width != target.Width || control.Height != target.Height)
+                        throw new InvalidOperationException($"'{target.Id}' does not match its control mapping path or design size.");
+                }
                 if (target.Kind == "page" ? target.Background == null || !Regex.IsMatch(target.Background, @"\A#[0-9a-fA-F]{6}\z") : target.Background != null)
                     throw new InvalidOperationException($"'{target.Id}' requires #RRGGBB background on page targets only.");
                 if (target.Kind == "variant")
@@ -236,6 +247,35 @@ namespace SmartUI.UGUI.Editor
         }
 
         static bool Positive(float value) => value > 0 && !float.IsInfinity(value);
+
+        static void RequireControlSize(
+            string owner,
+            ControlLayout layout,
+            float width,
+            float height)
+        {
+            Check(
+                "width",
+                width,
+                layout.MinWidth,
+                layout.MaxWidth);
+            Check(
+                "height",
+                height,
+                layout.MinHeight,
+                layout.MaxHeight);
+
+            void Check(
+                string axis,
+                float value,
+                float minimum,
+                float? maximum)
+            {
+                if (!(minimum >= 0 && minimum <= value && Positive(value)) ||
+                    maximum is float limit && (!Positive(limit) || value > limit))
+                    throw new InvalidOperationException($"{owner} {axis} {value:G9} does not satisfy layout.min_{axis} {minimum:G9} and layout.max_{axis} {maximum?.ToString("G9") ?? "null"}.");
+            }
+        }
 
         void ValidateNodes(Target target, Action<string, string> requireDependency)
         {
@@ -270,9 +310,13 @@ namespace SmartUI.UGUI.Editor
                     case "control":
                         requireDependency(node.ControlId, target.Id);
                         var control = request.Controls[node.ControlId];
-                        if (node.Width != control.Width || node.Height != control.Height || node.Parameters == null ||
-                            node.Parameters.Keys.Any(id => !control.Parameters.ContainsKey(id)))
-                            throw new InvalidOperationException($"'{node.Id}' has a size or parameter incompatible with '{node.ControlId}'.");
+                        RequireControlSize(
+                            $"'{target.Id}/{node.Id}' instance of '{node.ControlId}'",
+                            control.Layout,
+                            node.Width,
+                            node.Height);
+                        if (node.Parameters == null || node.Parameters.Keys.Any(id => !control.Parameters.ContainsKey(id)))
+                            throw new InvalidOperationException($"'{node.Id}' has parameters incompatible with '{node.ControlId}'.");
                         foreach (var pair in control.Parameters)
                         {
                             var parameter = pair.Value;

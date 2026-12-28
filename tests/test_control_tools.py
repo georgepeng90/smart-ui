@@ -56,13 +56,15 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
             fields = {"project_root": root, "expected_revision": built["revision"],
                       "expected_registry_revision": None, "expected_construction_revision": None,
                       "layout_id": "screen", "node_id": "first", "control_id": "action",
-                      "parameters": {"caption": "first.label.text"}}
+                      "parameters": {"caption": "first.label.text"}, "size_range": {"max_width": 96}}
             plan = await call_tool(client, "project_extract_control", **fields)
             assert plan["operation"] == "plan" and plan["revision"] == built["revision"]
             assert {path: path.read_bytes() for path in folders.rglob("*") if path.is_file()} == previous
             created = await call_tool(client, "project_extract_control", **fields, operation="apply")
             assert created["recipe"] == plan["recipe"]
             assert created["definition"] == plan["definition"]
+            assert created["definition"]["layout"] == {"min_width": 56, "max_width": 96,
+                                                       "min_height": 34, "max_height": 34}
         async with project_session(process) as client:
             library = await call_tool(client, "project_search_reusable", project_root=root, query="caption")
             assert library["controls"]["action"]["recipe_status"] == "resolved"
@@ -70,6 +72,13 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
                                     parameters={"caption": "A A"}, width=56, height=34)
             assert check["preview_status"] == "ready" and check["instance"]["parameters"] == {"caption": "A A"}
             assert check["measurements"]["engine"] == "chromium"
+            large = await call_tool(client, "project_inspect_control", project_root=root, control_id="action",
+                                    parameters={"caption": "A A"}, width=96, height=34)
+            assert large["size_match"] and large["preview_status"] == "ready"
+            assert large["instance"]["width"] == 96 and large["design_size"]["width"] == 56
+            matches = await call_tool(client, "project_search_reusable", project_root=root,
+                                      query="caption", width=96, height=34)
+            assert matches["controls"]["action"]["size_match"]
             too_long = await call_tool(client, "project_inspect_control", project_root=root, control_id="action",
                                        parameters={"caption": "A" * 40})
             assert too_long["preview_status"] == "blocked"
@@ -105,6 +114,23 @@ def test_extract_parameterized_group_and_replace_in_another_process(typography_p
             assert dependencies["pages"]["independent"]["stale_reasons"] == []
 
     asyncio.run(workflow())
+
+
+def test_extract_validates_public_size_range_before_replacing_the_group(exported_project):
+    store, context = exported_project
+    root = context["project_root"]
+    group = {"id": "tile", "kind": "group", "x": 0, "y": 0, "width": 18, "height": 12,
+             "layout": {"direction": "absolute"}, "children": [image_node("art", x=0, y=0)]}
+    saved = save(store, context, [group])
+    editor = ControlEditor(UnityBuildStore(UnityStore(store)))
+    args = (root, saved["revision"], None, None, "screen", "tile", "badge", {})
+    for bounds in ({"min_width": 19, "max_width": None}, {"max_width": 10}, {"min_height": True},
+                   {"width": 35}, {"max_height": 0}, []):
+        with pytest.raises(ProjectError):
+            editor.extract(*args, operation="apply", size_range=bounds)
+        assert store.get_layout(root, "screen")["revision"] == saved["revision"]
+    planned = editor.extract(*args, size_range={"max_width": None})
+    assert planned["definition"]["layout"] == {"min_width": 18, "max_width": None, "min_height": 12, "max_height": 12}
 
 
 def test_ui_context_returns_project_rules_and_only_matching_index_entries(typography_project, label, monkeypatch):

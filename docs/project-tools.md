@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.21.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.22.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -226,7 +226,7 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 `project_search_reusable(project_root, query="", image_scope="public", width=null, height=null)` 检索控件和公共图素。空查询返回所选范围的全部候选。`image_scope="project"` 包括未列为公共的已登记图像，`is_public` 表示当前公开范围。查询不会更改可见性。图像结果包含尺寸、几何、预览路径、使用位置和来源问题。
 
-控件结果包含用途、使用位置、公开参数、制作默认值、必填项和文件状态。`recipe_status="missing"` 表示只有目录记录，`resolved` 表示已有可展开的制作定义。宽高须同时提供，`size_match` 表示目标尺寸是否符合当前规则。没有目标尺寸或制作定义时该值为 `null`。搜索不进行试排。
+控件结果包含用途、使用位置、公开参数、制作默认值、必填项和文件状态。`recipe_status="missing"` 表示只有目录记录，`resolved` 表示已有可展开的制作定义。宽高须同时提供，`size_match` 表示目标尺寸是否落在公开范围内。该结果尚未核对内边距、文字、嵌套和切片。没有目标尺寸或制作定义时该值为 `null`。搜索不进行试排。
 
 `project_inspect_control(project_root, control_id, parameters={}, width=null, height=null)` 查看一个控件的公开定义、制作定义、依赖和使用位置，用指定参数和尺寸做静态试排。含文字时在 Chromium 中核对文本框和溢出，`measurements` 返回实测节点与警告，不发布截图。`preview_status="ready"` 时可取 `instance` 并按父级布局设置本页的 ID 和位置。`blocked` 时先看 `blockers` 和 `missing_parameters`。实例示例里的必填参数仍需按页面需求明确填写。`file_status="file_checked"` 只表示已核对登记文件，浏览器截图、Unity Editor 回读和业务交互分别验收。
 
@@ -339,7 +339,7 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 
 ### 控件实例
 
-`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。按控件声明填写公开参数，沿用当前默认值时省略对应参数键，无覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。页面保存和构建时，实例的实际布局宽高须等于控件的固定设计尺寸。调整尺寸时先改控件，随后更新受影响页面的实例。
+`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。按控件声明填写公开参数，沿用当前默认值时省略对应参数键，无覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。实例的实际布局宽高须落在控件的公开范围内。省略试排尺寸时使用设计尺寸。调整范围后，通过页面依赖查询定位需要重新试排的实例。
 
 ```json
 {"id":"confirm","kind":"control","control_id":"button.primary","x":32,"y":100,"width":240,"height":48,
@@ -375,6 +375,8 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 ```
 
 `parameters` 的值由原节点 ID 和最后一个属性名组成，节点 ID 可含点。只允许公开文字节点的 `text` 和图像节点的 `asset_id`，无参数时传 `{}`。原值作为控件默认值。控件保留内部排列、图文、嵌套引用、组件使用约定、子节点适配及重叠规则。实例保留原分组 ID、在父级里的位置和适配。`replace_source` 默认开启，设为 `false` 时只创建控件。工具返回 `definition` 和 `recipe`，不会覆盖同名控件或推断交互逻辑。
+
+可选的 `size_range` 在分组原宽高的基础上覆盖指定的上下限。例如原分组为 240×64，传 `{"min_width":180,"max_width":360}` 后，宽度允许 180 到 360 像素，高度固定为 64。可用 `min_height` 和 `max_height` 约束高度，上限为 `null` 表示不限制。范围须包含原尺寸。提取和替换保留原有排版，自动替换只匹配与设计尺寸相同的分组。新增实例可按该范围试排。
 
 `project_replace_with_control` 使用已有控件。除 `project_root` 和三个版本外，明确给出选中的分组。
 
@@ -476,7 +478,7 @@ HTML 可缩放，并可显示安全区、布局框、内容框、可见范围和
 
 `project_preview_layout_variants(project_root, expected_revision, layout_id, variants)` 用同一正式布局对比画布尺寸、安全区、译文、字体角色和图像状态。`variants` 为非空列表，场景 ID 不区分大小写且须唯一。每个场景提供 `id`、`width` 和 `height`。可选的 `texts` 按独立文字节点 ID 替换非空文案。
 
-预览控件时，`control_parameters` 按正式页面中的实例 ID 覆盖公开参数。以下场景只更换 `confirm` 实例的 `caption`，其他参数沿用本页设置或控件默认值。`texts`、`images` 和 `text_styles` 仍只接受正式布局内的图文节点，不可通过 `confirm/label` 等展开路径改写控件内部。
+预览控件时，`control_sizes` 可按正式实例 ID 指定正整数宽度、高度或两者，例如 `{"confirm":{"width":360}}`。`control_states` 选择按钮状态，例如 `{"confirm":"pressed"}`。`normal` 使用本次实例参数生效后的正常图像，其余状态使用控件声明的对应图像。状态仅作用于该场景和实例，报告记录实际使用的图像。`control_parameters` 按正式页面中的实例 ID 覆盖公开参数。以下场景只更换 `confirm` 实例的 `caption`，其他参数沿用本页设置或控件默认值。`texts`、`images` 和 `text_styles` 仍只接受正式布局内的图文节点，不可通过 `confirm/label` 等展开路径改写控件内部。
 
 ```json
 {"id":"long-label","width":1080,"height":1920,"control_parameters":{"confirm":{"caption":"确认领取全部奖励"}}}

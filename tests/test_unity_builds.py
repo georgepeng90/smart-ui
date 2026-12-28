@@ -69,6 +69,57 @@ def button_state_edit(builder, root):
     return context, public, recipe
 
 
+def test_resized_page_passes_public_limits_and_preserves_the_design_rect(builder_project):
+    root, store, builder, cli = builder_project
+    public = definition(layout={"min_width": 18, "max_width": 56, "min_height": 12, "max_height": 40})
+    drawing = {"kind": "base", "width": 18, "height": 12, "nodes": [image_node("bg", x=0, y=0)],
+               "slots": {}, "button": None,
+               "unity_adaptation": {"bg": {"anchor_min": [0, 0], "anchor_max": [1, 1]}}}
+    builder.define_recipe(root, builder.context(root)["revision"], "panel", drawing, public)
+    save(store, store.context(root), [control("tile", "panel", x=2, y=3, width=56, height=40)])
+    base = prepare(builder, root, ["panel"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    assert builder.execute(root, base["request_id"])["status"] == "completed"
+    request = prepare(builder, root, [], ["screen"], "plan")["request"]
+    assert request["schema_version"] == 3
+    assert request["controls"]["panel"]["layout"] == public["layout"]
+    assert base["request"]["targets"][0]["nodes"][0]["width"] == 18
+    assert request["targets"][0]["nodes"][0]["width"] == 56
+    assert len(cli.calls) == 1
+
+
+def test_resized_flow_needs_matching_static_anchors_before_preparing_a_request(builder_project):
+    root, store, builder, cli = builder_project
+    drawing = {"kind": "base", "width": 18, "height": 12, "root_layout": {"direction": "row"},
+               "nodes": [{"kind": "image", "asset_id": "button", "id": "bg", "width": "fill", "height": 12}],
+               "slots": {}, "button": None}
+    builder.define_recipe(root, builder.context(root)["revision"], "panel", drawing, definition())
+    save(store, store.context(root), [control("tile", "panel", x=0, y=0, width=50, height=12)])
+    with pytest.raises(ProjectError, match="tile/bg.*锚点"):
+        prepare(builder, root, [], ["screen"])
+    assert not cli.calls and not (Path(root) / "smart-ui/unity/operations").exists()
+    drawing["unity_adaptation"] = {"bg": {"anchor_min": [0, 1], "anchor_max": [1, 1]}}
+    builder.define_recipe(root, builder.context(root)["revision"], "panel", drawing)
+    base = prepare(builder, root, ["panel"])
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
+    assert builder.execute(root, base["request_id"])["status"] == "completed"
+    assert prepare(builder, root, [], ["screen"])["status"] == "prepared"
+
+
+def test_nested_controls_reject_accumulated_rounding_drift(builder_project):
+    root, store, builder, _ = builder_project
+    group = {"kind": "group", "id": "inner", "x": 0, "y": 0, "width": 20, "height": 12,
+             "layout": {"direction": "absolute"}, "children": [image_node("bg", x=0, y=0)]}
+    drawing = {"kind": "base", "width": 24, "height": 12, "nodes": [group], "button": None, "slots": {},
+               "unity_adaptation": {"inner": {"anchor_min": [0.5, 1], "anchor_max": [1, 1]},
+                                    "bg": {"anchor_min": [0.5, 1], "anchor_max": [0.5, 1]}}}
+    builder.define_recipe(root, builder.context(root)["revision"], "panel", drawing, definition())
+    # 父级左边向右移动 1.5，宽度增加 1.5。内层再移动 0.75，逐级取整会得到 3。
+    save(store, store.context(root), [control("tile", "panel", x=0, y=0, width=27, height=12)])
+    with pytest.raises(ProjectError, match="tile/bg.*锚点"):
+        prepare(builder, root, [], ["screen"])
+
+
 class FakeCli:
     def __init__(self):
         self.calls = []
@@ -117,7 +168,7 @@ def prepared_result(request_path, statuses, *, overall="success", write_files=Tr
                         meta_sha256=_sha(output.with_suffix(".prefab.meta").read_bytes()),
                         slot_bindings={key: 700 for key in target["slots"]}, source_guids=[])
         targets.append(item)
-    return {"schema_version": 2, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
+    return {"schema_version": 3, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
             "status": overall, "targets": targets, "error": "模拟失败" if overall == "failed" else None}
 
 
@@ -193,7 +244,7 @@ def test_build_copies_source_from_a_nested_sprite_directory(project):
     assert asset["output_path"] == "Assets/SmartUI/Sprites/button.png"
 
 
-@pytest.mark.parametrize("payload", [[], {"schema_version": 2.0}, {"schema_version": 1}])
+@pytest.mark.parametrize("payload", [[], {"schema_version": 3.0}, {"schema_version": 2}])
 def test_operation_rejects_invalid_request_shape_and_schema(builder_project, payload):
     root, _, builder, _ = builder_project
     define_image(builder, root, "button")
@@ -868,7 +919,7 @@ def test_page_result_validates_each_nested_instance_scope(builder_project, probl
         elif problem == "wrong_source":
             instances["cancel"]["background"]["file_id"] = 702
         write_result(request_path, {
-            "schema_version": 2, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
+            "schema_version": 3, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
             "status": "success", "targets": [{
                 "kind": "page", "id": target["id"], "path": target["path"], "status": "created",
                 "guid": page_guid, "sha256": _sha(output.read_bytes()),

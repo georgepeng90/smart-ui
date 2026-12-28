@@ -90,12 +90,13 @@ class ControlEditor:
 
     def extract(self, project_root, expected_revision, expected_registry_revision, expected_construction_revision,
                 layout_id, node_id, control_id, parameters, *, name=None, description="", replace_source=True,
-                operation="plan"):
+                operation="plan", size_range=None):
         if type(replace_source) is not bool:
             raise ProjectError("replace_source 必须是布尔值")
         return self._edit(project_root, expected_revision, expected_registry_revision, expected_construction_revision,
                           control_id, [{"layout_id": layout_id, "node_id": node_id}], operation,
-                          extraction={"parameters": parameters, "name": name, "description": description},
+                          extraction={"parameters": parameters, "name": name, "description": description,
+                                      "size_range": size_range},
                           replace_source=replace_source)
 
     def replace(self, project_root, expected_revision, expected_registry_revision, expected_construction_revision,
