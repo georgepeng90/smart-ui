@@ -3,6 +3,7 @@
 from copy import deepcopy
 import math
 import re
+from typing import NamedTuple
 
 from . import typography
 from .comparisons import _check_output_size
@@ -265,9 +266,19 @@ def _resolve_component_usages(state, groups, usages):
     return result
 
 
+class _ExpandedLayout(NamedTuple):
+    nodes: list
+    dependencies: dict
+    fixed_sizes: dict
+    unity_adaptation: dict
+    allow_overlap: list
+    implicit_overlays: set
+
+
 def expand_preview_controls(state, nodes):
     """展开嵌套控件并检查实例参数，保留后续排版所需的依赖与固定尺寸。"""
     dependencies, fixed_sizes = {}, {}
+    adaptation, allow_overlap, implicit_overlays = {}, [], set()
     count = 0
 
     def expand(node, scope, depth):
@@ -283,7 +294,7 @@ def expand_preview_controls(state, nodes):
             return {**node, "id": node_id}
 
         from .projects import ProjectError
-        from .unity_recipes import control_preview
+        from .unity_recipes import control_group, control_preview
 
         control_id = node["control_id"]
         try:
@@ -292,17 +303,24 @@ def expand_preview_controls(state, nodes):
             raise ValueError(f"控件实例 {node_id}（{control_id}）：{error}") from error
         dependencies.update(preview["dependencies"])
         fixed_sizes[node_id] = (preview["width"], preview["height"])
+        for child_id, settings in preview.get("unity_adaptation", {}).items():
+            adaptation[f"{node_id}/{child_id}"] = settings
+        for pair in preview.get("allow_overlap", ()):
+            allow_overlap.append([f"{node_id}/{child_id}" for child_id in pair])
         group = {key: value for key, value in node.items() if key not in ("control_id", "parameters")}
-        return dict(group, id=node_id, kind="group", layout={"direction": "absolute"},
-                    children=[expand(child, node_id, depth + 1) for child in preview["nodes"]])
+        group.update(control_group(preview, node_id))
+        if "root_layout" not in preview and "allow_overlap" not in preview:
+            implicit_overlays.add(node_id)
+        group["children"] = [expand(child, node_id, depth + 1) for child in preview["nodes"]]
+        return group
 
-    return [expand(node, None, 1) for node in nodes], dependencies, fixed_sizes
+    return _ExpandedLayout([expand(node, None, 1) for node in nodes], dependencies, fixed_sizes,
+                           adaptation, allow_overlap, implicit_overlays)
 
 
 def iter_page_preview_nodes(state, nodes):
     """按当前控件定义遍历浏览器使用的分组及图文，无需测量布局。"""
-    expanded, _, _ = expand_preview_controls(state, nodes)
-    yield from iter_layout_nodes(expanded)
+    yield from iter_layout_nodes(expand_preview_controls(state, nodes).nodes)
 
 
 def _layout_tree(nodes, placed, groups):
@@ -324,9 +342,14 @@ def _layout_tree(nodes, placed, groups):
 def resolve_definition(state, definition, *, include_layout_tree=False, preview=None):
     """解析当前资产和文字样式，校验构建输入使用的真实文件。"""
     result = deepcopy(definition)
-    result["nodes"], dependencies, fixed_sizes = expand_preview_controls(state, result["nodes"])
-    if dependencies:
-        result["control_dependencies"] = dependencies
+    expanded = expand_preview_controls(state, result["nodes"])
+    result["nodes"] = expanded.nodes
+    if expanded.dependencies:
+        result["control_dependencies"] = expanded.dependencies
+    if expanded.unity_adaptation:
+        result.setdefault("unity_adaptation", {}).update(expanded.unity_adaptation)
+    if expanded.allow_overlap:
+        result.setdefault("checks", {}).setdefault("allow_overlap", []).extend(expanded.allow_overlap)
     content_text, usages = [], {}
     fonts = preview.fonts if preview is not None else {}
     for node in iter_layout_nodes(result["nodes"]):
@@ -357,12 +380,12 @@ def resolve_definition(state, definition, *, include_layout_tree=False, preview=
             measured = widths[node["id"]]
             _integer(measured["width"], f"文字节点 {node['id']} 测得的内容宽度", 1)
             node.update(width=measured["width"], content_insets=measured["content_insets"])
-    result["nodes"], groups, baseline_groups = arrange_definition(result, fixed_sizes=fixed_sizes)
+    result["nodes"], groups, baseline_groups = arrange_definition(result, fixed_sizes=expanded.fixed_sizes)
     if include_layout_tree:
         result["layout_tree"] = _layout_tree(definition["nodes"], result["nodes"], groups)
     for group in groups:
-        if group["id"] in fixed_sizes:
-            # 控件内部图文按定义叠放；页面仍检查控件实例与同级节点的重叠。
+        if group["id"] in expanded.implicit_overlays:
+            # 未声明根布局的控件按绝对坐标叠放，保留实例与同级节点的重叠检查。
             group["direction"] = "overlay"
     if groups:
         result["layout_groups"] = groups
@@ -370,8 +393,6 @@ def resolve_definition(state, definition, *, include_layout_tree=False, preview=
         result["baseline_groups"] = baseline_groups
     if usages:
         result["component_usage"] = _resolve_component_usages(state, groups, usages)
-    if "unity_adaptation" in definition:
-        result["unity_adaptation"] = deepcopy(definition["unity_adaptation"])
     verified = set()
     for node in result["nodes"]:
         if node["kind"] != "image":

@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.18.2 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.19.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -326,7 +326,7 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
  "parameters":{"caption":"确认"}}
 ```
 
-浏览器从控件定义解析内部图文，按实例 ID 生成 `confirm/label` 等预览节点。正式布局只保存控件引用及其参数，显示场景中的 `texts`、`images` 和 `text_styles` 只按正式布局中的图文节点 ID 修改。预览展开后同样限制为 512 个节点、32 层。Unity 从同一正式布局取得分组、图文和控件实例的静态矩形。控件制作和接入见 [Unity 接入工具](unity-tools.md)。
+浏览器从控件定义解析内部图文，按实例 ID 生成 `confirm/label` 等预览节点。页面负责放置实例，控件定义负责内部排列、使用约定和子节点的适配。预览展开后同样限制为 512 个节点、32 层。Unity 从同一正式布局取得分组、图文和控件实例的静态矩形。控件制作和接入见 [Unity 接入工具](unity-tools.md)。
 
 ### 分组与尺寸
 
@@ -408,7 +408,13 @@ HTML 可缩放，并可显示安全区、布局框、内容框、可见范围和
 
 `checks.visual_alignment_tolerance` 为可选非负整数像素。声明后，工具检查居中轴上各直接子节点的可见中心与分组内容中心的偏移：行分组检查纵向，列分组检查横向，叠放分组按 `align` 与 `justify` 各自启用。子分组采用其内容框中心，完全透明的图像不参与比较。超出容差时记录 `visual_alignment_offset` 提示，不自动移动节点。像素边界和文字估计都只辅助视觉复查；需要校正时可明确设置 `visual_offset`。
 
-`project_preview_layout_variants(project_root, expected_revision, layout_id, variants)` 用同一正式布局对比画布尺寸、安全区、译文、字体角色和图像状态。`variants` 为非空列表，场景 ID 不区分大小写且须唯一。每个场景提供 `id`、`width`、`height`、`texts`。`texts` 按现有文字节点 ID 替换非空文案，可传空对象。
+`project_preview_layout_variants(project_root, expected_revision, layout_id, variants)` 用同一正式布局对比画布尺寸、安全区、译文、字体角色和图像状态。`variants` 为非空列表，场景 ID 不区分大小写且须唯一。每个场景提供 `id`、`width` 和 `height`。可选的 `texts` 按独立文字节点 ID 替换非空文案。
+
+预览控件时，`control_parameters` 按正式页面中的实例 ID 覆盖公开参数。以下场景只更换 `confirm` 实例的 `caption`，其他参数沿用本页设置或控件默认值。`texts`、`images` 和 `text_styles` 仍只接受正式布局内的图文节点，不可通过 `confirm/label` 等展开路径改写控件内部。
+
+```json
+{"id":"long-label","width":1080,"height":1920,"control_parameters":{"confirm":{"caption":"确认领取全部奖励"}}}
+```
 
 可选的 `safe_area` 覆盖内缩量。`text_styles` 将现有文字节点 ID 映射到已登记的文字角色 ID，可与 `texts` 一起检查译文和字体。`images` 将现有图像节点 ID 映射到已登记的资产 ID。对比组件状态时，可将场景命名为 `normal`、`pressed` 等，并给同一节点选用对应的资产。每个场景按实际引用校验资产来源、样式和字体，再按原布局约束排版。
 

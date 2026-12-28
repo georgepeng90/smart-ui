@@ -13,6 +13,7 @@ from smartui_mcp.layout import ProjectLayout
 from smartui_mcp.unity import DOCUMENT, REGISTRY, UnityStore
 from smartui_mcp.unity_builds import CONSTRUCTION, UnityBuildStore
 from smartui_mcp.unity_cli import UnityCliError
+from test_component_usage import usage
 from test_compositions import text_node
 from test_control_pages import control
 from test_page_layouts import image_node, label, project_font, save, typography_project, typography_spec
@@ -742,6 +743,56 @@ def test_explicit_asset_parameter_is_collected_and_pixel_change_only_affects_dep
     assert first["targets"][0]["dependency_sha256"] != second["targets"][0]["dependency_sha256"]
 
 
+def test_control_build_uses_root_padding_and_local_adaptation_without_extra_parent(builder_project, usage):
+    root, store, builder, _ = builder_project
+    context = store.context(root)
+    spec = context["data"]["components"]["sample"]["spec"]
+    shared = store.define_component(root, context["revision"], "shared", "布局约定", spec | {"usage": usage})
+    settings = {"anchor_min": [0, 0], "anchor_max": [1, 1], "pivot": [0.25, 1]}
+    recipe = {"kind": "base", "width": 44, "height": 34, "button": None, "slots": {},
+              "root_layout": {"direction": "row", "align": "center", "gap": 2}, "component_id": "shared",
+              "nodes": [{"kind": "image", "id": "icon", "asset_id": "button", "width": 8, "height": 12},
+                        {"kind": "group", "id": "frame", "layout": {"direction": "absolute"},
+                         "width": "fill", "height": "fill", "children": [image_node("bg", x=1, y=2)]}],
+              "unity_adaptation": {"icon": settings | {"annotate": True}, "bg": {"pivot": [0, 0]}}}
+    current = builder.define_recipe(root, builder.context(root)["revision"], "button", recipe, definition=definition())
+    current = builder.define_recipe(root, current["revision"], "alt", {"kind": "variant", "overrides": []},
+                                    definition=definition(base_control_id="button"),
+                                    expected_registry_revision=current["registry_revision"])
+    wrapper = {"kind": "base", "width": 48, "height": 38, "button": None, "slots": {},
+               "root_layout": {"direction": "overlay", "padding": 2}, "nodes": [control("inner", "alt")],
+               "unity_adaptation": {"inner": {"pivot": [1, 1]}}}
+    current = builder.define_recipe(root, current["revision"], "wrapper", wrapper,
+                                    definition=definition(dependencies=["alt"]),
+                                    expected_registry_revision=current["registry_revision"])
+
+    def targets():
+        return prepare(builder, root, ["button", "alt", "wrapper"], operation="plan")["request"]["targets"]
+
+    before = targets()
+    base, variant, parent = before
+    assert base["nodes"] == [
+        image_node("icon", x=5, y=10, width=8, parent_id=None, **settings),
+        {"id": "frame", "kind": "group", "parent_id": None, "x": 15, "y": 4, "width": 20, "height": 24},
+        image_node("bg", x=1, y=2, parent_id="frame", pivot=[0, 0]),
+    ]
+    assert variant["nodes"] == [] and variant["base_control_id"] == "button"
+    assert parent["nodes"] == [control("inner", "alt", x=2, y=2, parent_id=None, pivot=[1, 1])]
+
+    usage["pivot"]["x"] = 0.75
+    store.define_component(root, shared["revision"], "shared", "布局约定", spec | {"usage": usage})
+    changed_usage = targets()
+    for first, second in zip(before, changed_usage, strict=True):
+        assert first["direct_sha256"] == second["direct_sha256"]
+        assert first["dependency_sha256"] != second["dependency_sha256"]
+    recipe["unity_adaptation"]["icon"]["pivot"] = [0.5, 0.5]
+    builder.define_recipe(root, current["revision"], "button", recipe)
+    changed_adaptation = targets()
+    for old, new in zip(changed_usage, changed_adaptation, strict=True):
+        assert (old["direct_sha256"] != new["direct_sha256"]) == (old["id"] == "button")
+        assert old["dependency_sha256"] != new["dependency_sha256"]
+
+
 def test_generated_dependency_must_apply_current_recipe_before_page_prepare(builder_project):
     root, store, builder, cli = builder_project
     define_image(builder, root, "button")
@@ -836,6 +887,47 @@ def test_page_result_validates_each_nested_instance_scope(builder_project, probl
             builder.execute(root, prepared["request_id"])
         statuses = {item["request_id"]: item["status"] for item in builder.context(root)["operations"]}
         assert statuses[prepared["request_id"]] == "reconcile_required"
+
+
+@pytest.fixture
+def measured_caption(typography_project, label):
+    store, context = typography_project
+    root = context["project_root"]
+    builder = UnityBuildStore(UnityStore(store), FakeCli())
+    configured = builder.configure(root, None, {"fonts": {}})
+    del label["x"], label["y"]
+    caption = {"slot_id": "title", "property": "text", "value_type": "string", "required": False, "description": ""}
+    recipe = {"kind": "base", "width": 96, "height": 34, "button": None, "root_layout": {"direction": "row"},
+              "nodes": [label | {"width": "content", "wrap": False, "text": "A"},
+                        {"id": "bar", "kind": "image", "width": "fill", "height": 12, "asset_id": "button"}],
+              "slots": {"title": {"node_id": "label", "component": "text"}}}
+    builder.define_recipe(root, configured["revision"], "action", recipe,
+                          definition(slots={"title": slot("text")}, parameters={"caption": caption}))
+    return root, store, builder
+
+
+def test_static_page_rejects_overrides_that_need_a_new_content_measurement(measured_caption):
+    root, store, builder = measured_caption
+    node = control("buy", "action", x=2, y=2, width=96, parameters={"caption": "AAA"})
+    page = save(store, store.context(root), [node], width=100)
+    with pytest.raises(ProjectError, match="buy.*label.*text.*重排"):
+        prepare(builder, root, [], ["screen"], "plan")
+    save(store, page, [node | {"parameters": {"caption": "A"}}], width=100)
+    with pytest.raises(ProjectError, match="请先构建或核对依赖控件 action"):
+        prepare(builder, root, [], ["screen"], "plan")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_variant_checks_text_and_style_overrides_independently(measured_caption, reverse):
+    root, _, builder = measured_caption
+    changes = [{"node_id": "label", "property": "text", "value": "AAA"},
+               {"node_id": "label", "property": "text_style_id", "value": "button-label"}]
+    if reverse:
+        changes.reverse()
+    builder.define_recipe(root, builder.context(root)["revision"], "long", {"kind": "variant", "overrides": changes},
+                          definition(base_control_id="action"), builder.unity.context(root)["revision"])
+    with pytest.raises(ProjectError, match="变体 long.*label.*text.*重排"):
+        prepare(builder, root, ["action", "long"], operation="plan")
 
 
 def test_font_asset_bytes_affect_control_direct_signature_without_rewriting_page(typography_project, label):

@@ -12,6 +12,7 @@ from .unity import UnityStore, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
 from .unity_contract import ControlDefinition, parse_model
 from .unity_prefabs import _is_file_id, inspect_prefab, verify_prefab
+from .unity_recipes import recipe_layout
 
 
 CONSTRUCTION = "unity/construction.json"
@@ -137,7 +138,22 @@ def _inspect_result_prefab(root, request, registry, target, item, sources):
     return file
 
 
-def _flat_nodes(state, definition):
+def _check_static_overrides(item, overrides, owner):
+    """嵌套实例和变体只覆盖属性，Editor 不会据此重新排列同级节点。"""
+    from .page_layouts import iter_layout_nodes
+
+    changes = [change for change in overrides if change["property"] in ("text", "text_style_id")]
+    if not changes:
+        return
+    measured = {node["id"]: node for node in iter_layout_nodes(item["nodes"]) if node.get("width") == "content"}
+    for change in changes:
+        child = measured.get(change["node_id"])
+        if child is not None and child[change["property"]] != change["value"]:
+            raise ProjectError(f"{owner} 覆盖了内容定宽节点 {child['id']} 的 {change['property']}，"
+                               "Unity 静态预制体无法随文字重排，请为可变文案设置固定宽度或 fill")
+
+
+def _flat_nodes(state, definition, *, control=False):
     from .page_layouts import iter_layout_nodes, resolve_definition
     identifiers = set()
     for node in iter_layout_nodes(definition["nodes"]):
@@ -149,7 +165,8 @@ def _flat_nodes(state, definition):
         identifiers.add(identifier)
         if node.get("overflow") in ("shrink", "clip") or "max_lines" in node or node.get("layout", {}).get("align") == "baseline":
             raise ProjectError(f"Unity 静态构建暂不支持节点 {node['id']} 的裁切、缩字、max_lines 或基线排列")
-    resolved = resolve_definition(state, definition, include_layout_tree=True)
+    layout = recipe_layout(definition) if control else definition
+    resolved = resolve_definition(state, layout, include_layout_tree=True)
     if resolved.get("baseline_groups"):
         raise ProjectError("Unity 静态构建暂不支持基线排列")
     result = []
@@ -157,6 +174,14 @@ def _flat_nodes(state, definition):
 
     def visit(nodes, parent=None, x=0, y=0):
         for node in nodes:
+            if node["kind"] == "control" and node["parameters"]:
+                source = state["unity_controls"][node["control_id"]]
+                changes = []
+                for key, value in node["parameters"].items():
+                    parameter = source["parameters"][key]
+                    slot = source["slots"][parameter["slot_id"]]
+                    changes.append({"node_id": slot["node_id"], "property": parameter["property"], "value": value})
+                _check_static_overrides(source, changes, f"控件实例 {node['id']}（{node['control_id']}）")
             item = {key: deepcopy(node[key]) for key in (
                 "id", "kind", "width", "height", "asset_id", "text", "text_style_id", "align", "wrap", "overflow",
                 "control_id", "parameters") if key in node}
@@ -168,7 +193,9 @@ def _flat_nodes(state, definition):
             if node["kind"] == "group":
                 visit(node["children"], node["id"], node["x"], node["y"])
 
-    visit(resolved["layout_tree"])
+    tree = resolved["layout_tree"]
+    # 排版时的 root 就是预制体本身，直接子节点相对它定位。
+    visit(tree[0]["children"] if control and tree[0]["id"] == "root" else tree)
     return result
 
 
@@ -409,8 +436,9 @@ class UnityBuildStore:
             if key not in control_ids:
                 continue
             kind = recipe["kind"]
-            nodes = [] if kind == "variant" else _flat_nodes(source, {
-                "width": item["width"], "height": item["height"], "background": "#000000", "nodes": recipe["nodes"]})
+            if kind == "variant":
+                _check_static_overrides(resolved[effective[key]["base_control_id"]], recipe["overrides"], f"变体 {key}")
+            nodes = [] if kind == "variant" else _flat_nodes(source, item, control=True)
             target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
                       "base_control_id": effective[key]["base_control_id"], "nodes": nodes,
                       "overrides": deepcopy(recipe.get("overrides", [])), "slots": item["slots"], "button": recipe.get("button")}
@@ -431,7 +459,7 @@ class UnityBuildStore:
         control_resources, control_inputs = {}, {}
         for key in ordered:
             item = resolved[key]
-            nodes = list(iter_layout_nodes(item["nodes"]))
+            nodes = list(iter_layout_nodes(recipe_layout(item)["nodes"]))
             assets, styles = self._resource_ids(nodes, [], item["button"], resolved)
             control_resources[key] = assets, styles
             control_inputs[key] = {

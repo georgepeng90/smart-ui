@@ -378,14 +378,14 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
                                   nodes: list[dict[str, Any]], safe_area: dict[str, Any] | None = None,
                                   checks: dict[str, Any] | None = None,
                                   unity_adaptation: dict[str, Any] | None = None) -> Any:
-        """覆盖当前布局定义；图像引用 asset_id，文字引用 text_style_id 并独立指定文案与文本框。"""
+        """保存布局。用 control 节点引用 control_id 并传 parameters。图像引用 asset_id，文字引用 text_style_id。"""
         return await asyncio.to_thread(projects.save_layout, project_root, expected_revision, layout_id, name,
                                        width, height, background, nodes, safe_area, checks, unity_adaptation)
 
     @server.tool()
     async def project_preview_layout_variants(project_root: str, expected_revision: str, layout_id: StrictStr,
                                                variants: list[dict[str, Any]]) -> Any:
-        """按文案、画布尺寸和安全区批量预览场景，保存本机检查资料，保持正式布局不变。"""
+        """批量预览不同尺寸、语言和状态。用 control_parameters 按实例 ID 覆盖公开参数，正式布局保持不变。"""
         from .page_variants import preview_layout_variants
 
         return await asyncio.to_thread(preview_layout_variants, projects, project_root, expected_revision,

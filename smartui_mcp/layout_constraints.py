@@ -154,8 +154,8 @@ def _group_boxes(node, inner):
             yield Box(inner.x + x, inner.y + y, width, height)
 
 
-def arrange_definition(definition, *, fixed_sizes=None):
-    """由尺寸已确定的布局树生成按绘制顺序排列的节点及分组信息。"""
+def arrange_definition(definition, *, fixed_sizes=None, defer_content_width=False):
+    """按绘制顺序排版。控件登记时可先按文字宽度下限检查静态尺寸。"""
     placed, groups, baseline_groups = [], [], []
     fixed_sizes = fixed_sizes or {}
 
@@ -185,9 +185,18 @@ def arrange_definition(definition, *, fixed_sizes=None):
         if node["layout"].get("align") == "baseline":
             baseline_groups.append({"id": node["id"], "y": inner.y, "height": inner.height,
                                     "node_ids": child_ids})
+        pending_row = False
+        if defer_content_width and any(child["width"] == "content" for child in node["children"]):
+            # 文字实测宽度至少为 1。按此下限仍放不下的固定内容和间距可立即报错。
+            pending_row = layout["direction"] == "row"
+            node = dict(node, children=[dict(child, width=1) if child["width"] == "content" else child
+                                        for child in node["children"]])
         for child, child_box in zip(node["children"], _group_boxes(node, inner), strict=True):
             if not inner.contains(child_box):
                 raise ValueError(f"节点 {child['id']} 的布局内容区域超出分组 {node['id']} 的内边距边界")
+            if pending_row and child["width"] == "fill":
+                # 同一行剩余宽度取决于实测结果，先不据此核对控件尺寸或子树。
+                continue
             place(child, child_box)
 
     for node in definition["nodes"]:

@@ -3,7 +3,9 @@
 from copy import deepcopy
 from graphlib import CycleError, TopologicalSorter
 
-from .page_layouts import expand_preview_controls, iter_layout_nodes, validate_definition
+from .component_usage import resolve_usage
+from .layout_constraints import arrange_definition
+from .page_layouts import _apply_component_padding, expand_preview_controls, iter_layout_nodes, validate_definition
 from .projects import ProjectError, _identifier, spec_sha256
 from .unity_contract import validate_catalog
 
@@ -12,6 +14,7 @@ _SLOT_COMPONENTS = {"text": "text", "image": "image", "content": "rect", "event"
 _PROPERTIES = {"text": "text", "asset_id": "image", "text_style_id": "text"}
 _PARAMETER_TYPES = {"text": "string", "asset_id": "asset_id"}
 _BUTTON_STATES = {"normal", "highlighted", "pressed", "selected", "disabled"}
+_LAYOUT_FIELDS = {"root_layout", "component_id", "unity_adaptation", "allow_overlap"}
 
 
 def _fields(value, fields, label):
@@ -29,9 +32,32 @@ def _value(value, property_name, label):
         _identifier(value, label)
 
 
-def _validated_nodes(width, height, nodes):
+def control_group(item, node_id):
+    """将控件的内部排版规则应用到预制体根或页面实例。"""
+    group = {"id": node_id, "kind": "group", "layout": item.get("root_layout", {"direction": "absolute"})}
+    if "component_id" in item:
+        group["component_id"] = item["component_id"]
+    return group
+
+
+def recipe_layout(item):
+    """将控件根作为设计画布内的分组，沿用页面的约束校验和排版。"""
+    nodes = item["nodes"]
+    if "root_layout" in item or "component_id" in item:
+        nodes = [dict(control_group(item, "root"), region="canvas", children=nodes)]
+    layout = {"width": item["width"], "height": item["height"], "background": "#000000",
+              "nodes": nodes, "unity_adaptation": item.get("unity_adaptation", {})}
+    if "allow_overlap" in item:
+        layout["checks"] = {"allow_overlap": item["allow_overlap"]}
+    return layout
+
+
+def _validate_nodes(item):
+    adaptation = item.get("unity_adaptation", {})
+    if not isinstance(adaptation, dict) or "root" in adaptation:
+        raise ProjectError("控件 unity_adaptation 必须按内部节点 ID 声明；root 的适配由实例指定")
     try:
-        return validate_definition(width, height, "#000000", nodes)["nodes"]
+        validate_definition(**recipe_layout(item))
     except ValueError as error:
         raise ProjectError(str(error)) from error
 
@@ -62,9 +88,10 @@ def parse_recipe(value):
 
     if kind not in ("base", "external"):
         raise ProjectError("控件制作定义的 kind 必须是 base、external 或 variant")
-    _fields(value, {"kind", "width", "height", "nodes", "slots", "button"}, "控件制作定义")
-    nodes = _validated_nodes(value["width"], value["height"], value["nodes"])
-    if "root" in _node_index(nodes):
+    required = {"kind", "width", "height", "nodes", "slots", "button"}
+    _fields(value, required | (value.keys() & _LAYOUT_FIELDS), "控件制作定义")
+    _validate_nodes(value)
+    if "root" in _node_index(value["nodes"]):
         raise ProjectError("控件内部节点不得使用保留的 root ID")
     if not isinstance(value["slots"], dict):
         raise ProjectError("控件 slots 必须是按槽位 ID 组织的对象")
@@ -180,6 +207,7 @@ def resolve_recipes(definitions, recipes, state):
         base_id = definition["base_control_id"]
         source = resolved[base_id] if base_id is not None else recipe
         item = {field: deepcopy(source[field]) for field in ("width", "height", "nodes", "slots", "button")}
+        item.update({key: deepcopy(source[key]) for key in source.keys() & _LAYOUT_FIELDS})
         # 参数说明保留在公开目录，预览、构建和依赖摘要共用实际绑定字段。
         item["parameters"] = {
             key: {field: value for field, value in parameter.items() if field != "description"}
@@ -194,7 +222,7 @@ def resolve_recipes(definitions, recipes, state):
                 if nodes.get(node_id, {}).get("kind") != _PROPERTIES[property_name]:
                     raise ProjectError(f"变体 {control_id} 无法覆盖节点 {node_id} 的 {property_name}")
                 nodes[node_id][property_name] = override["value"]
-            _validated_nodes(item["width"], item["height"], item["nodes"])
+            _validate_nodes(item)
 
         for axis in ("width", "height"):
             minimum, maximum = (definition["layout"][f"{limit}_{axis}"] for limit in ("min", "max"))
@@ -221,14 +249,34 @@ def resolve_recipes(definitions, recipes, state):
     return resolved
 
 
+def _check_control_layout(state, item):
+    """登记时检查本控件的静态几何，不加载字体、图像或展开依赖控件。"""
+    layout = deepcopy(recipe_layout(item))
+    usages, fixed_sizes = {}, {}
+    for node in iter_layout_nodes(layout["nodes"]):
+        if node["kind"] == "group" and "component_id" in node:
+            _apply_component_padding(state, node, usages)
+        elif node["kind"] == "control":
+            nested = state["unity_controls"][node["control_id"]]
+            fixed_sizes[node["id"]] = (nested["width"], nested["height"])
+    _, groups, _ = arrange_definition(layout, fixed_sizes=fixed_sizes, defer_content_width=True)
+    for group in groups:
+        if "component_id" in group:
+            resolve_usage(state, group["component_id"], group["box"])
+
+
 def validate_control_update(state, registry, recipes, control_id):
-    """保证引用仍可展开。已有实例的尺寸和文件在页面保存、构建时核对。"""
+    """校验本控件的布局和受影响的引用。已有页面尺寸和文件在页面保存、构建时核对。"""
     definitions = {key: item["definition"] for key, item in registry["controls"].items()}
     controls = resolve_recipes(definitions, recipes, state)
     state["unity_controls"] = controls
     affected = {key for key, item in controls.items() if control_id in item["dependencies"]}
     if not affected:
         return
+    try:
+        _check_control_layout(state, controls[control_id])
+    except ValueError as error:
+        raise ProjectError(f"控件 {control_id} 布局无效：{error}") from error
     for key, page in state["layouts"].items():
         nodes = page["definition"]["nodes"]
         if not any(node["kind"] == "control" and node["control_id"] in affected for node in iter_layout_nodes(nodes)):
@@ -259,6 +307,13 @@ def control_preview(controls, control_id, parameters):
     for parameter_id, parameter in item["parameters"].items():
         if parameter["required"] and parameter_id not in parameters:
             raise ProjectError(f"控件 {control_id} 缺少必需参数 {parameter_id}")
-    _validated_nodes(item["width"], item["height"], nodes)
-    return {"width": item["width"], "height": item["height"], "nodes": nodes,
-            "dependencies": dict(item["dependencies"])}
+    preview = {"width": item["width"], "height": item["height"], "nodes": nodes,
+               "dependencies": dict(item["dependencies"])}
+    preview.update({key: deepcopy(item[key]) for key in item.keys() & _LAYOUT_FIELDS})
+    _validate_nodes(preview)
+    # 直接子组的 canvas 指控件自身。嵌入页面后要使用控件局部坐标。
+    for node in nodes:
+        if node.get("region") == "canvas":
+            del node["region"]
+            node.update(x=0, y=0, width=item["width"], height=item["height"])
+    return preview

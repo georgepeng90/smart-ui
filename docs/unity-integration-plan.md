@@ -4,7 +4,7 @@
 锚点、枢轴及滚动视口和内容内缩。通用构建将锚点和枢轴写入受管 RectTransform，以父节点参考尺寸换算
 位置和尺寸差值，并在复验时读回。滚动视口和内容内缩由项目根据其 ScrollRect 结构配置并验收。
 
-SmartUI PhotoCraft v0.18.2 已提供控件目录、制作定义、正式页面控件预览、Unity CLI 调度和通用 uGUI 构建脚本。基础预制体、变体及页面嵌套的工具链实现已具备，固定边角和基础尺寸已有通用 Editor 样片验证。运行时布局、完整字体效果和业务适配仍属后续范围。当前接口见 [Unity 接入工具](unity-tools.md)，具体边界见[预制体复用方案](unity-prefab-reuse-plan.md)。本文承接[总体规划](toolchain-roadmap.md)中的资源交付、Unity uGUI 和工程端持续维护。
+SmartUI PhotoCraft v0.19.0 已提供控件目录、制作定义、正式页面控件预览、Unity CLI 调度和通用 uGUI 构建脚本。基础预制体、变体及页面嵌套的工具链实现已具备，固定边角和基础尺寸已有通用 Editor 样片验证。运行时布局、完整字体效果和业务适配仍属后续范围。当前接口见 [Unity 接入工具](unity-tools.md)，具体边界见[预制体复用方案](unity-prefab-reuse-plan.md)。本文承接[总体规划](toolchain-roadmap.md)中的资源交付、Unity uGUI 和工程端持续维护。
 
 接入目标是把 SmartUI 的页面设计变成可以接入项目框架、响应运行时内容变化、保留业务引用并持续更新的 uGUI 预制体。建议采用“设计数据导出、Unity 导入器、项目适配器”三部分：设计数据表达布局和资源语义，导入器管理资源与对象更新，项目适配器接入具体控件、字体、本地化、加载和业务绑定。
 
@@ -21,11 +21,11 @@ SmartUI PhotoCraft v0.18.2 已提供控件目录、制作定义、正式页面�
 | 布局 | 绝对定位、行、列、叠放、内边距、间距、`fill`、`content`、安全区和基线 | Unity 实际尺寸与文字测量、运行时重排、布局属性的控制权 |
 | 文字 | 角色 ID、源字体摘要、字号、行高、字距、填色、描边、投影及溢出策略 | TextMeshPro 字体资产和材质、本地化入口、缺字检查、目标端排版与效果校准 |
 | 组件使用 | 文字范围、命中范围、枢轴和必需状态名称 | 控件类型、状态到具体资产的映射、事件和数据绑定、动画目标 |
-| 控件目录与复用 | 独立控件目录、文本预制体身份和文件核对、公开槽位、静态清单实例、变体及嵌套依赖 | 浏览器布局的控件引用、Unity 导入、继承效果及运行检查 |
+| 控件目录与复用 | 控件目录、文件身份核对、公开槽位、浏览器控件预览、变体及嵌套预制体构建 | 具体工程的继承效果及运行检查 |
 | 依赖与更新 | 来源过期检查、页面依赖查询、显式重建、revision 并发检查 | Unity 端导入基线、人工改动冲突、项目资源依赖、更新后引用与运行行为检查 |
 | 预览与检查 | Chromium 页面、PNG、静态布局测量及场景变体 | Unity Play Mode、实际交互、目标平台及设备显示验收 |
 
-当前页面只有 `image`、`text`、`group` 三种节点，`group.component_id` 只引用组件使用规格，尚不表示 Unity 控件实例。组件的 `required_states` 只列出状态名，并不指定哪个图像节点使用哪份状态资产，也没有切换逻辑。同组件可能登记多个同名状态的资产，因此不能据此自动构造按钮状态机。
+当前页面支持 `image`、`text`、`group` 和 `control`。`group.component_id` 引用组件使用规格，`control.control_id` 引用可复用控件。组件的 `required_states` 只列出状态名，未指定哪个图像节点使用哪份状态资产。同组件可能登记多个同名状态的资产，按钮需要显式声明目标图像和状态映射。
 
 当前接入清单引用控件登记和制作来源，并接收独立提供的实例矩形和绑定键。浏览器构建把 `content` 变成测量宽度、把 `fill` 变成具体尺寸，并应用视觉偏移，文字缩字和基线调整在后续渲染时发生。其快照适合作为指定条件下的视觉对照。后续接入运行时布局时需要保留原有约束及测量规则。当前实现依据见 [page_layouts.py](../smartui_mcp/page_layouts.py)、[layout_constraints.py](../smartui_mcp/layout_constraints.py)、[component_usage.py](../smartui_mcp/component_usage.py) 和 [page_builds.py](../smartui_mcp/page_builds.py)。
 

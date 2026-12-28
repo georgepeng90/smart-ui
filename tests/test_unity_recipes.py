@@ -83,6 +83,59 @@ def test_resolves_nested_variant_and_applies_preview_parameters(button_inputs):
     assert recipes == before
 
 
+def test_variant_inherits_root_layout_and_adaptation_through_nested_dependencies(button_inputs):
+    definitions, recipes, state = button_inputs
+    button = recipes["button"]
+    for child in button["nodes"]:
+        del child["x"], child["y"]
+        child["width"] = "fill"
+    button["root_layout"] = {"direction": "overlay", "align": "center"}
+    button["unity_adaptation"] = {"title": {"pivot": [0, 1]}}
+    resolved = resolve_recipes(definitions, recipes, state)
+    preview = control_preview(resolved, "alt", {"caption": "实例"})
+    assert preview["root_layout"] == button["root_layout"]
+    assert preview["unity_adaptation"] == button["unity_adaptation"]
+    assert preview["nodes"][0]["asset_id"] == "alt"
+    assert preview["nodes"][1]["text"] == "实例"
+    preview["root_layout"]["align"] = "end"
+    preview["unity_adaptation"]["title"]["pivot"][0] = 1
+    assert resolved["alt"]["root_layout"] == button["root_layout"]
+    assert resolved["alt"]["unity_adaptation"] == button["unity_adaptation"]
+    for field in ("root_layout", "unity_adaptation"):
+        changed = deepcopy(recipes)
+        changed["button"][field] = preview[field]
+        dependencies = resolve_recipes(definitions, changed, state)["wrapper"]["dependencies"]
+        for key in ("button", "alt"):
+            assert dependencies[key] != resolved["wrapper"]["dependencies"][key]
+
+
+@pytest.mark.parametrize(("fields", "reason"), [
+    ({"root_layout": {"direction": "row"}}, "多余.*x.*y"),
+    ({"root_layout": {"direction": "absolute", "gap": 2}}, "absolute.*gap"),
+    ({"component_id": ""}, "component_id"),
+    ({"unity_adaptation": {"root": {"pivot": [1, 0]}}}, "root.*实例"),
+    ({"unity_adaptation": {"missing": {"pivot": [1, 0]}}}, "现有布局节点"),
+    ({"unity_adaptation": {"bg": {"anchor_min": [1, 0]}}}, "同时声明"),
+    ({"unity_adaptation": {"title": {"pivot": [0, 2]}}}, "pivot"),
+    ({"allow_overlap": [["bg", "missing"]]}, "allow_overlap.*现存节点"),
+    ({"allow_overlap": [["bg", "title"], ["title", "bg"]]}, "allow_overlap.*重复节点对"),
+])
+def test_recipe_checks_root_children_and_local_adaptation(button_inputs, fields, reason):
+    _, recipes, _ = button_inputs
+    with pytest.raises(ProjectError, match=reason):
+        parse_recipe(recipes["button"] | fields)
+
+
+def test_variant_inherits_only_declared_overlap_pairs_and_invalidates_nested_preview(button_inputs):
+    definitions, recipes, state = button_inputs
+    recipes["button"]["root_layout"] = {"direction": "absolute"}
+    before = resolve_recipes(definitions, recipes, state)
+    recipes["button"]["allow_overlap"] = [["bg", "title"]]
+    after = resolve_recipes(definitions, recipes, state)
+    assert control_preview(after, "alt", {"caption": "标题"})["allow_overlap"] == [["bg", "title"]]
+    assert after["wrapper"]["dependencies"] != before["wrapper"]["dependencies"]
+
+
 def test_preserves_explicit_equal_variant_intent_in_semantic_digest(button_inputs):
     definitions, recipes, state = button_inputs
     recipes["alt"]["overrides"][0]["value"] = "bg"

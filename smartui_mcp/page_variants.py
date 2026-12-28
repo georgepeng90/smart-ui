@@ -19,6 +19,12 @@ from .references import _temporary_directory
 
 _WINDOWS_DEVICE_NAMES = {"CON", "PRN", "AUX", "NUL",
                          *(f"{prefix}{index}" for prefix in ("COM", "LPT") for index in range(1, 10))}
+_NODE_OVERRIDES = {
+    "texts": ("text", "text", "文字节点"),
+    "text_styles": ("text", "text_style_id", "文字节点"),
+    "images": ("image", "asset_id", "图像节点"),
+    "control_parameters": ("control", "parameters", "控件实例"),
+}
 
 
 def _write_json(path, value):
@@ -26,15 +32,19 @@ def _write_json(path, value):
                     encoding="utf-8", newline="\n")
 
 
-def _apply_node_overrides(nodes, overrides, field, kind, target):
-    name = "文字" if kind == "text" else "图像"
+def _apply_node_overrides(nodes, overrides, field):
+    kind, target, name = _NODE_OVERRIDES[field]
     if not isinstance(overrides, dict):
-        raise ValueError(f"{field} 必须是按{name}节点 ID 组织的对象")
+        raise ValueError(f"{field} 必须是按{name} ID 组织的对象")
     for node_id, value in overrides.items():
         node = nodes.get(node_id)
         if node is None or node["kind"] != kind:
-            raise ValueError(f"{field}.{node_id} 必须引用正式布局中的{name}节点")
-        if target == "text":
+            raise ValueError(f"{field}.{node_id} 必须引用正式布局中的{name}")
+        if target == "parameters":
+            if not isinstance(value, dict):
+                raise ValueError(f"{field}.{node_id} 必须是按公开参数 ID 组织的对象")
+            value = node[target] | value
+        elif target == "text":
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{field}.{node_id} 必须是非空字符串")
         else:
@@ -43,11 +53,11 @@ def _apply_node_overrides(nodes, overrides, field, kind, target):
 
 
 def _variant_definition(base, variant, identifiers):
-    required = {"id", "width", "height", "texts"}
+    required = {"id", "width", "height"}
     if not isinstance(variant, dict):
         raise ValueError("预览场景必须是对象")
     missing = required - variant.keys()
-    extra = variant.keys() - required - {"safe_area", "images", "text_styles"}
+    extra = variant.keys() - required - {"safe_area"} - _NODE_OVERRIDES.keys()
     if missing or extra:
         raise ValueError(f"场景字段不完整或包含未知字段，缺少 {sorted(missing)}，多余 {sorted(extra, key=str)}")
     identifier = variant["id"]
@@ -65,11 +75,9 @@ def _variant_definition(base, variant, identifiers):
         validate_insets(variant["safe_area"], "safe_area")
         definition["safe_area"] = variant["safe_area"]
     nodes = {node["id"]: node for node in iter_layout_nodes(definition["nodes"])}
-    _apply_node_overrides(nodes, variant["texts"], "texts", "text", "text")
-    if "text_styles" in variant:
-        _apply_node_overrides(nodes, variant["text_styles"], "text_styles", "text", "text_style_id")
-    if "images" in variant:
-        _apply_node_overrides(nodes, variant["images"], "images", "image", "asset_id")
+    for field in _NODE_OVERRIDES:
+        if field in variant:
+            _apply_node_overrides(nodes, variant[field], field)
     return validate_definition(**definition)
 
 

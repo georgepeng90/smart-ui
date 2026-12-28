@@ -11,12 +11,16 @@ import pytest
 
 from smartui_mcp.page_variants import preview_layout_variants
 from smartui_mcp.projects import ProjectError
+from smartui_mcp.unity import UnityStore
+from smartui_mcp.unity_builds import UnityBuildStore
+from test_control_pages import control
 from test_export_workflow import export_item
 from test_page_layouts import (
     exported_project, image_node, label, project, project_bytes, project_font, save, text_node,
     typography_project, typography_spec,
 )
 from test_review_workflow import record_sample_run
+from test_unity import button_definition, persistent_files
 
 
 def _read(path):
@@ -103,8 +107,7 @@ def test_invalid_scene_preflights_before_rendering_and_render_failure_keeps_publ
     assert (rendering / "current/scenes/replacement/overview.png").is_file()
 
 
-def test_variants_compare_current_exported_states_and_select_locale_styles(typography_project, typography_spec, label):
-    store, context = typography_project
+def _export_button_states(store, context):
     root = context["project_root"]
     component = context["data"]["components"]["sample"]
     sprite = {"x": 0, "y": 0, "width": 4, "height": 6, "basis": "状态列表每个图素占 4×6"}
@@ -122,7 +125,13 @@ def test_variants_compare_current_exported_states_and_select_locale_styles(typog
     normal = {**export_item(), "region": {"x": 0, "y": 0, "width": 4, "height": 6}, "geometry": geometry}
     pressed = {**normal, "asset_id": "button-pressed", "state": "pressed",
                "output_path": "smart-ui/exports/ui/button-pressed.png", "region": {**normal["region"], "x": 4}}
-    exported = store.export_assets(root, drawn["revision"], "sample", [normal, pressed])
+    return store.export_assets(root, drawn["revision"], "sample", [normal, pressed])
+
+
+def test_variants_compare_current_exported_states_and_select_locale_styles(typography_project, typography_spec, label):
+    store, context = typography_project
+    root = context["project_root"]
+    exported = _export_button_states(store, context)
     style = typography_spec["styles"]["button-label"]
     locale_font = Path(style["font_path"]).with_name("locale.ttf")
     shutil.copyfile(style["font_path"], locale_font)
@@ -151,6 +160,102 @@ def test_variants_compare_current_exported_states_and_select_locale_styles(typog
     assert ({key for key in normal_report["resources"] if key.startswith("font-")} !=
             {key for key in locale_report["resources"] if key.startswith("font-")})
     assert store.get_layout(root, "screen") == saved
+
+
+@pytest.fixture
+def control_page(typography_project, label):
+    store, context = typography_project
+    root = context["project_root"]
+    exported = _export_button_states(store, context)
+    definition = button_definition()
+    definition["text_style_ids"] = ["button-label"]
+    definition["slots"]["art"] = {"kind": "image", "component_type": "Image", "required": True, "description": "底图"}
+    definition["parameters"]["skin"] = {"slot_id": "art", "property": "asset_id", "value_type": "asset_id",
+                                         "required": False, "description": "按钮底图"}
+    catalog = UnityStore(store)
+    catalog.define_control(root, None, "button.primary", definition)
+    UnityBuildStore(catalog).define_recipe(root, None, "button.primary", {
+        "kind": "base", "width": 44, "height": 34, "button": None,
+        "slots": {"label": {"node_id": "label", "component": "text"},
+                  "art": {"node_id": "background", "component": "image"}},
+        "nodes": [image_node("background", x=0, y=0, width=44, height=34),
+                  {**label, "x": 0, "width": 44, "wrap": False}],
+    })
+    actions = {"id": "actions", "kind": "group", "x": 0, "y": 0, "width": 88, "height": 34,
+               "layout": {"direction": "row"}, "children": [
+                   control("buy", parameters={"caption": "A", "skin": "button"}),
+                   control("cancel", parameters={"caption": "AA"}),
+               ]}
+    title = {**label, "id": "title", "y": 34, "height": 26, "text": "A"}
+    return store, save(store, exported, [actions, title], width=96, height=60)
+
+
+def test_variants_merge_public_parameters_per_instance_without_changing_the_page(control_page):
+    store, saved = control_page
+    root = saved["project_root"]
+    before = persistent_files(Path(root))
+    result = preview_layout_variants(store, root, saved["revision"], "screen", [
+        {"id": "long", "width": 96, "height": 60, "control_parameters": {"buy": {"caption": "AAA"}}},
+        _scene("pressed", texts={"title": "AA"}, control_parameters={"buy": {"skin": "button-pressed"}}),
+    ])
+    long, pressed = [_read(scene["report"]) for scene in result["scenes"]]
+    assert long["control_dependencies"] == pressed["control_dependencies"]
+    long_actions, long_title = long["definition"]["nodes"]
+    pressed_actions, pressed_title = pressed["definition"]["nodes"]
+    assert long_actions["children"][0]["parameters"] == {"caption": "AAA", "skin": "button"}
+    assert pressed_actions["children"][0]["parameters"] == {"caption": "A", "skin": "button-pressed"}
+    original_cancel = saved["layout"]["definition"]["nodes"][0]["children"][1]
+    assert long_actions["children"][1] == pressed_actions["children"][1] == original_cancel
+    assert (long_title["text"], pressed_title["text"]) == ("A", "AA")
+    widths = [{node["id"]: node["content_box"][2] for node in report["renderer"]["nodes"] if node["kind"] == "text"}
+              for report in (long, pressed)]
+    assert widths[0]["buy/label"] - widths[1]["buy/label"] == 24
+    assert widths[0]["cancel/label"] == widths[1]["cancel/label"]
+    for scene, color in zip(result["scenes"], [(170, 20, 20), (20, 130, 30)], strict=True):
+        with Image.open(scene["overview"]) as image:
+            rgb = image.convert("RGB")
+            assert rgb.getpixel((22, 2)) == color
+            assert rgb.getpixel((66, 2)) == (170, 20, 20)
+    assert persistent_files(Path(root)) == before
+    assert store.get_layout(root, "screen") == saved
+
+
+@pytest.mark.parametrize("override,match", [
+    ({"control_parameters": []}, r"control_parameters.*控件实例 ID"),
+    ({"control_parameters": {"title": {}}}, r"control_parameters.title.*控件实例"),
+    ({"control_parameters": {"button.primary": {}}}, r"control_parameters.button.primary.*控件实例"),
+    ({"control_parameters": {"buy": []}}, r"control_parameters.buy.*公开参数 ID"),
+    ({"control_parameters": {"buy": {"label": "AA"}}}, r"控件实例 buy.*未公开参数 label"),
+    ({"control_parameters": {"buy": {"caption": 123}}}, r"控件实例 buy.*参数 caption.*非空字符串"),
+    ({"control_parameters": {"buy": {"skin": "missing"}}}, r"buy/background.*不存在的资产.*missing"),
+    ({"texts": {"buy/label": "AA"}}, r"texts.buy/label.*文字节点"),
+    ({"text_styles": {"buy/label": "button-label"}}, r"text_styles.buy/label.*文字节点"),
+    ({"images": {"buy/background": "button-pressed"}}, r"images.buy/background.*图像节点"),
+])
+def test_variant_rejects_invalid_control_overrides_before_publication(control_page, override, match):
+    store, saved = control_page
+    root = saved["project_root"]
+    with pytest.raises(ProjectError, match=rf"预检.*variants\[1\].*invalid.*{match}"):
+        preview_layout_variants(store, root, saved["revision"], "screen", [
+            _scene("valid"), _scene("invalid", **override),
+        ])
+    assert not (Path(root) / ".smartui/previews/variants/screen").exists()
+    assert store.get_layout(root, "screen") == saved
+
+
+def test_stale_control_image_override_keeps_the_last_published_scene(control_page):
+    store, saved = control_page
+    root = saved["project_root"]
+    published = preview_layout_variants(store, root, saved["revision"], "screen", [_scene("published")])
+    report = Path(published["report"])
+    before = report.read_bytes()
+    newer = record_sample_run(store, store.context(root), "newer", (20, 100, 180, 255))
+    with pytest.raises(ProjectError, match="预检.*pressed.*button-pressed.*重新导出"):
+        preview_layout_variants(store, root, newer["revision"], "screen", [
+            _scene("pressed", control_parameters={key: {"skin": "button-pressed"} for key in ("buy", "cancel")}),
+        ])
+    assert report.read_bytes() == before
+    assert Path(published["scenes"][0]["overview"]).is_file()
 
 
 @pytest.mark.parametrize("override,match", [
