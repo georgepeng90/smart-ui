@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.24.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.25.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -285,7 +285,7 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
 
 控件结果包含用途、使用位置、公开参数、制作默认值、必填项和文件状态。`recipe_status="missing"` 表示只有目录记录，`resolved` 表示已有可展开的制作定义。宽高须同时提供，`size_match` 表示目标尺寸是否落在公开范围内。该结果尚未核对内边距、文字、嵌套和切片。没有目标尺寸或制作定义时该值为 `null`。搜索不进行试排。
 
-`project_inspect_control(project_root, control_id, parameters={}, width=null, height=null)` 查看一个控件的公开定义、制作定义、依赖和使用位置，用指定参数和尺寸做静态试排。含文字时在 Chromium 中核对文本框和溢出，`measurements` 返回实测节点与警告，不发布截图。`preview_status="ready"` 时可取 `instance` 并按父级布局设置本页的 ID 和位置。`blocked` 时先看 `blockers` 和 `missing_parameters`。实例示例里的必填参数仍需按页面需求明确填写。`file_status="file_checked"` 只表示已核对登记文件，浏览器截图、Unity Editor 回读和业务交互分别验收。
+`project_inspect_control(project_root, control_id, parameters={}, width=null, height=null)` 查看一个控件的公开定义、制作定义、依赖和使用位置，用指定参数和尺寸做静态试排。含文字时在 Chromium 中核对文本框和溢出，`measurements` 返回实测节点与警告，不发布截图。`preview_status="ready"` 时可取 `instance` 并按父级布局设置本页的 ID 和位置。`blocked` 时 `instance` 为 `null`。按 `blockers` 和 `missing_parameters` 处理后重新试排。`parameter_defaults` 展示制作定义里的默认值，必填参数仍须显式传入。`file_status="file_checked"` 只表示已核对登记文件，浏览器截图、Unity Editor 回读和业务交互分别验收。
 
 `project_find_repetitions(project_root, layout_id=null, node_id=null, limit=20, offset=0)` 跨页查询重复分组。指定 `layout_id` 时只返回该页涉及的候选，仍展示其他页的匹配位置。`node_id` 必须和 `layout_id` 一起使用。每次可返回 1 到 100 组，`total` 表示总组数。
 
@@ -396,7 +396,7 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 
 ### 控件实例
 
-`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。按控件声明填写公开参数，沿用当前默认值时省略对应参数键，无覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。实例的实际布局宽高须落在控件的公开范围内。省略试排尺寸时使用设计尺寸。调整范围后，通过页面依赖查询定位需要重新试排的实例。
+`control` 节点引用有预览定义的 Unity 控件或变体。每个实例保存独立的 `id`、`control_id`、布局字段和显式 `parameters`。必填参数即使与默认值相同也须传入。可选参数沿用默认值时省略。没有必填参数且无需覆盖时传空对象。业务绑定通过 Unity 接入资料单独维护。实例的实际布局宽高须落在控件的公开范围内。省略试排尺寸时使用设计尺寸。调整范围后，通过页面依赖查询定位需要重新试排的实例。
 
 ```json
 {"id":"confirm","kind":"control","control_id":"button.primary","x":32,"y":100,"width":240,"height":48,
@@ -447,7 +447,7 @@ schema 升级的本机备份按 `.smartui/migrations/<源版本>-to-<目标版�
 }
 ```
 
-工具按树的顺序核对内部结构、布局、样式和适配，忽略不同的节点 ID 和分组外部位置。只有公开参数允许的差异才会转为实例值。分组根需要明确的设计宽高，不能直接提取整页区域或未定尺寸的分组。若有不兼容的差异、嵌套实例的业务绑定或必填业务槽位会被隐藏、版本已变化，整批停止。请先处理报出的具体差异。
+工具按树的顺序核对内部结构、布局、样式和适配，忽略不同的节点 ID 和分组外部位置。控件按公开的宽高范围匹配分组。即使设计尺寸不同，只要分组尺寸在范围内，也会列入候选。只有公开参数允许的差异才会转为实例值。预演和保存时按分组的实际尺寸核对替换前后的排版。分组根需要明确的设计宽高，不能直接提取整页区域或未定尺寸的分组。若有不兼容的差异、嵌套实例的业务绑定或必填业务槽位会被隐藏、版本已变化，整批停止。请先处理报出的具体差异。
 
 若内部节点仍是组件、图集元素或已导出资产的 1× 尺寸依据，替换前需要调整相应规格并重新导出受影响的资产。原分组根的 ID 和尺寸保留，引用根的规格可以沿用。也可先用 `replace_source=false` 创建控件，保留原分组。
 

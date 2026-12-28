@@ -124,7 +124,7 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 | `kind` | `base` 生成普通 Prefab，`external` 为已有 Prefab 提供预览定义 |
 | `width`、`height` | 正整数设计尺寸，须符合公开目录的尺寸范围 |
 | `nodes` | 控件根的直接子节点，使用页面节点格式。图像和文字样式须已登记。隐含控件根使用保留 ID `root` |
-| `root_layout` | 可选。控件根的内部排列，沿用页面分组的 `layout`，例如行排列、内边距和间距。省略时使用绝对定位 |
+| `root_layout` | 可选。控件根的内部排列，沿用页面分组的 `layout`，例如行排列、内边距和间距。省略时使用绝对定位，并检查同级节点的内容重叠。有意叠放的节点对用 `allow_overlap` 声明，整个分组需要叠放排列时用 `overlay` |
 | `component_id` | 可选。沿用制作组件声明的 `spec.usage`，将使用约定应用到控件根 |
 | `unity_adaptation` | 可选。按内部节点的本地 ID 指定锚点、轴心和标注选项。控件根在外部的适配由引用它的实例声明 |
 | `allow_overlap` | 可选。沿用页面 `checks.allow_overlap` 的节点对格式，按控件内部 ID 声明允许重叠的同级节点。页面预览会为每个实例单独应用这些规则 |

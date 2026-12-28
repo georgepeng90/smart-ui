@@ -367,7 +367,7 @@ class UnityStore:
     def _render(registry, effective):
         lines = ["# Unity 基础控件目录与使用说明", "", "本文由当前控件登记生成，通过项目工具维护。历史由 Git 保存。", "",
                  "预制体文件核对只覆盖文本对象标识、GUID、嵌套来源和摘要；Unity 导入、组件类型及运行效果尚未验证。", "",
-                 "创建版式时选择已登记控件并保留预制体嵌套。只传入明确需要的实例参数，其余属性继承。", ""]
+                 "创建版式时选择已登记控件并保留预制体嵌套。必填参数始终传入，省略的可选参数继承控件默认值。", ""]
         for key in sorted(registry["controls"]):
             definition = effective[key]
             record = registry["controls"][key]

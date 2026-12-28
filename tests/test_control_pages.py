@@ -86,7 +86,11 @@ def test_nested_control_uses_instance_namespace_and_transitive_snapshot_dependen
     verify_build(build)
     assert build["control_dependencies"] == dependencies
     assert [node["id"] for node in build["nodes"]] == ["card/button/background", "card/button/label"]
-    assert build["renderer"]["warnings"] == []
+    assert build["renderer"]["warnings"] == [
+        {"type": "content_overlap", "group_id": "card/button",
+         "nodes": [{"id": "card/button/background", "kind": "image"},
+                   {"id": "card/button/label", "kind": "text"}]}
+    ]
     inputs = json.loads(Path(build["files"]["inputs"]["path"]).read_text(encoding="utf-8"))
     assert inputs["control_dependencies"] == dependencies
     assert matches_unity_controls(state, build)

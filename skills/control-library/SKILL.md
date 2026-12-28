@@ -11,7 +11,7 @@ description: 从已有页面识别和提取通用控件，为新页面选择、�
 
 同一项目的查询和写入共用项目锁，逐个调用。需要多个实例时，一次查目录，依次试排有代表性的不同文案。遇到另一个操作正在进行，待它完成后再读取，不要移除它的锁文件。
 
-- **找到合适控件**。用 `project_inspect_control` 传入本页文案、图像参数和尺寸。`preview_status="ready"` 表示静态试排通过，含文字时查看 `measurements` 里的实际字号和警告。把返回的 `instance` 放进正式布局，指定页面内唯一的实例 ID。在行、列或叠放分组里去掉示例的 `x` 和 `y`，由父级排列。必填参数和仅用于本页的值写入 `parameters`，跟随默认值的可选参数可以省略。准备用于 Unity 的换图参数须与原图的像素尺寸、缩放方式、内容区域和切片边距一致。保存布局后用 `project_check_delivery` 检查。
+- **找到合适控件**。用 `project_inspect_control` 传入本页文案、图像参数和尺寸。`preview_status="ready"` 表示静态试排通过，含文字时查看 `measurements` 里的实际字号和警告。只有试排通过才会返回可用的 `instance`。若为 `blocked`，按 `blockers` 和 `missing_parameters` 处理后重新试排。必填参数必须显式提供，可选参数沿用默认值时可以省略。把通过试排的实例放进正式布局，指定页面内唯一的 ID。在行、列或叠放分组里去掉 `x` 和 `y`，由父级排列。准备用于 Unity 的换图参数须与原图的像素尺寸、缩放方式、内容区域和切片边距一致。保存布局后用 `project_check_delivery` 检查。
 - **目录里只有登记信息**。`recipe_status="missing"` 时，检查已有页面或可编辑来源。可以从有依据的节点补齐 `project_define_unity_recipe`，或选择其他可用控件。仅凭预览图和 Prefab 名称无法恢复内部结构。
 - **找不到合适的控件**。用 `project_find_repetitions` 查看相似的已有分组。公共图素不足时，可用 `image_scope="project"` 查阅本项目的其他图像，核对用途和来源。保持原有公开范围。
 

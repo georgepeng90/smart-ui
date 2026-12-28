@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 
+from .layout_constraints import control_size_matches, control_size_range
 from .page_layouts import iter_layout_nodes
 from .projects import ProjectError, _identifier
 from .unity_contract import ControlDefinition, parse_model
@@ -149,7 +150,7 @@ def _match_tree(layout, group, control_id, item, targets):
         fields = {key: value for key, value in node.items() if key not in ("id", "children")}
         expected = {key: value for key, value in target.items() if key not in ("id", "children")}
         if node is group:
-            for key in ("x", "y", "visual_offset"):
+            for key in ("x", "y", "width", "height", "visual_offset"):
                 fields.pop(key, None)
         else:
             mapping[source_id] = target_id
@@ -169,16 +170,13 @@ def _match_tree(layout, group, control_id, item, targets):
         for child, child_target in zip(children, targets_in_order, strict=True):
             compare(child, child_target)
 
-    root = dict(control_group(item, "root"), width=item["width"], height=item["height"], children=item["nodes"])
+    root = dict(control_group(item, "root"), children=item["nodes"])
     compare(group, root)
-    placement = {key: group[key] for key in ("id", "x", "y", "width", "height") if key in group}
-    if "visual_offset" in group:
-        placement["visual_offset"] = dict(group["visual_offset"])
-    return dict(placement, kind="control", control_id=control_id, parameters=parameters), mapping
+    return parameters, mapping
 
 
-def _match_groups(layout, groups, control_id, item):
-    _identifier(control_id, "控件 ID")
+def match_sized_groups(layout, groups, control_id, item):
+    """比较已按控件公开尺寸筛选的分组，核对内部节点、适配与重叠规则。"""
     targets = {}
     for key, parameter in item["parameters"].items():
         slot = item["slots"][parameter["slot_id"]]
@@ -188,10 +186,7 @@ def _match_groups(layout, groups, control_id, item):
     # 按原页面节点归属一次拆分重叠规则，节点对的顺序不影响语义。
     owners = {key: node_id for node_id, (_, mapping) in matches.items() for key in mapping}
     pairs = _internal_pairs(layout, owners)
-    for node_id, (instance, mapping) in matches.items():
-        # 未指定根布局和重叠规则时，预览会跳过所有直接子节点间的重叠检查。
-        if "root_layout" not in item and "allow_overlap" not in item and len(item["nodes"]) > 1:
-            raise ProjectError(f"节点 {node_id} 的 checks.allow_overlap 无法保留，控件 {control_id} 会跳过同级重叠检查")
+    for node_id, (_, mapping) in matches.items():
         if node_id in pairs or item.get("allow_overlap"):
             inverse = {target: key for key, target in mapping.items()}
             actual = {tuple(sorted(pair)) for pair in pairs.get(node_id, ())}
@@ -199,25 +194,25 @@ def _match_groups(layout, groups, control_id, item):
             if actual != expected:
                 left, right = min(actual ^ expected)
                 raise ProjectError(f"节点 {left} 与 {right} 的 checks.allow_overlap 与控件 {control_id} 不一致")
-        matches[node_id] = instance, {key: f"{node_id}/{target}" for key, target in mapping.items()}
     return matches, owners
-
-
-def match_group(layout, node_id, control_id, item, *, group=None):
-    """只读比较单个候选。已有固定尺寸分组索引时，直接传入对应节点。"""
-    groups = _fixed_groups(layout, [node_id]) if group is None else {node_id: group}
-    matches, _ = _match_groups(layout, groups, control_id, item)
-    return matches[node_id]
 
 
 def replace_groups(layout, node_ids, control_id, item):
     """同一页内一次替换多个互不包含的分组，保留外部排列、适配和重叠规则。"""
     result = deepcopy(layout)
     groups = _fixed_groups(result, node_ids)
-    matches, owners = _match_groups(result, groups, control_id, item)
     for node_id, group in groups.items():
+        width, height = group["width"], group["height"]
+        if not control_size_matches(item["layout"], width, height):
+            raise ProjectError(f"节点 {node_id}.width={width}、{node_id}.height={height} "
+                               f"超出控件 {control_id} 的公开布局范围（{control_size_range(item['layout'])}）")
+    matches, owners = match_sized_groups(result, groups, control_id, item)
+    for node_id, group in groups.items():
+        parameters, mapping = matches[node_id]
+        placement = {key: group[key] for key in ("id", "x", "y", "width", "height", "visual_offset") if key in group}
         group.clear()
-        group.update(matches[node_id][0])
+        group.update(placement, kind="control", control_id=control_id, parameters=parameters)
+        matches[node_id] = group, {key: f"{node_id}/{target}" for key, target in mapping.items()}
     if "unity_adaptation" in result:
         for key in owners:
             result["unity_adaptation"].pop(key, None)

@@ -69,15 +69,10 @@ def _normalize(resolved, node_map):
     checks["allow_overlap"] = sorted(sorted(mapped(key) for key in pair) for pair in checks.get("allow_overlap", ()))
 
 
-def _check_equivalence(layout_id, before, after, selected, node_map, item):
+def _check_equivalence(layout_id, before, after, node_map, item):
     _normalize(before, node_map)
     _normalize(after, {})
     before.setdefault("control_dependencies", {}).update(item["dependencies"])
-    # 无显式根布局的控件默认跳过内部重叠检查。只有一个子节点时没有同级重叠。
-    if "root_layout" not in item and "allow_overlap" not in item and len(item["nodes"]) == 1:
-        for group in before["layout_groups"]:
-            if group["id"] in selected and group["direction"] == "absolute":
-                group["direction"] = "overlay"
     for field in sorted(before.keys() | after.keys()):
         if before.get(field) != after.get(field):
             raise ProjectError(f"页面 {layout_id} 替换前后解析出的 {field} 不一致")
@@ -174,5 +169,5 @@ class ControlEditor:
                                    "instance": instance, "node_map": mapping}
         definition = validate_definition(**definition)
         after = resolve_definition(source, definition, preview=preview)
-        _check_equivalence(page["id"], before, after, selected, node_map, item)
+        _check_equivalence(page["id"], before, after, node_map, item)
         page.update(definition=definition, sha256=spec_sha256(definition))

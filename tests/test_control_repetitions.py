@@ -270,16 +270,17 @@ def test_one_changed_group_preserves_other_matches_and_does_not_rescan_nodes(mon
     state["unity_controls"] = resolve_recipes(definitions, recipes, sources)
     index = RepetitionIndex()
     calls = []
-    match = control_repetitions.match_group
+    match = control_repetitions.match_sized_groups
 
-    def record(scope, node_id, control_id, item, *, group):
+    def record(scope, groups, control_id, item):
+        (node_id, group), = groups.items()
         assert group["id"] == node_id
         assert scope["checks"]["allow_overlap"] == ((f"{node_id}.art", f"{node_id}.label"),)
         calls.append(node_id)
-        return match(scope, node_id, control_id, item, group=group)
+        return match(scope, groups, control_id, item)
 
     monkeypatch.setattr(control_groups, "iter_layout_nodes", lambda *_: pytest.fail("匹配不应重新查找节点"))
-    monkeypatch.setattr(control_repetitions, "match_group", record)
+    monkeypatch.setattr(control_repetitions, "match_sized_groups", record)
     original = index.suggestions("root", state, "first")
     assert len(calls) == 160 * 40
     calls.clear()
@@ -318,13 +319,14 @@ def test_moving_and_renaming_groups_preserves_matches_until_nested_overlap_chang
     state["unity_controls"] = resolve_recipes({"entry": definition}, {"entry": recipe}, sources)
     index = RepetitionIndex()
     calls = []
-    match = control_repetitions.match_group
+    match = control_repetitions.match_sized_groups
 
-    def record(scope, node_id, control_id, item, *, group):
+    def record(scope, groups, control_id, item):
+        node_id, = groups
         calls.append((node_id, scope["checks"]["allow_overlap"]))
-        return match(scope, node_id, control_id, item, group=group)
+        return match(scope, groups, control_id, item)
 
-    monkeypatch.setattr(control_repetitions, "match_group", record)
+    monkeypatch.setattr(control_repetitions, "match_sized_groups", record)
     first = _find(index, state, "first", "a")
     assert first[0]["existing_controls"] == [{"control_id": "entry", "targets": [_target("a")]}]
     assert calls == [("a", (("a.row.art", "a.row.label"), ("a.row", "a.extra")))]

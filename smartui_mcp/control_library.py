@@ -182,22 +182,20 @@ def inspect_instance(source, key, entry, recipe, parameters, size):
     instance = None
     if item is None:
         blockers.append({"code": "missing_recipe", "message": f"控件 {key} 仅有公开登记，请先保存制作定义"})
-    else:
-        # 示例显式列出缺少的必填参数，试排仍要求调用者自己提供。
-        examples = {name: result["parameter_defaults"][name] for name in missing}
-        instance = {"id": "instance", "kind": "control", "control_id": key, "x": 0, "y": 0,
-                    **(size or result["design_size"]), "parameters": examples | parameters}
-        if result["size_match"] is False:
-            blockers.append({"code": "size_mismatch",
-                             "message": f"请求尺寸 {size['width']}×{size['height']} 超出控件 {key} 的公开尺寸范围"
-                                        f"（{control_size_range(item['layout'])}）"})
+    elif result["size_match"] is False:
+        blockers.append({"code": "size_mismatch",
+                         "message": f"请求尺寸 {size['width']}×{size['height']} 超出控件 {key} 的公开尺寸范围"
+                                    f"（{control_size_range(item['layout'])}）"})
     if missing:
         blockers.append({"code": "missing_parameters", "message": f"请显式提供必填参数：{'、'.join(missing)}"})
 
     verified, measurements = set(), None
     if not blockers:
+        dimensions = size or result["design_size"]
+        instance = {"id": "instance", "kind": "control", "control_id": key, "x": 0, "y": 0,
+                    **dimensions, "parameters": parameters.copy()}
         try:
-            layout = validate_definition(**(size or result["design_size"]), background="#000000", nodes=[instance])
+            layout = validate_definition(**dimensions, background="#000000", nodes=[instance])
             with PreviewSession() as preview:
                 resolved = resolve_definition(source, layout, preview=preview)
                 verified = {node["asset_id"] for node in resolved["nodes"] if node["kind"] == "image"}
@@ -211,5 +209,6 @@ def inspect_instance(source, key, entry, recipe, parameters, size):
         blockers.append({"code": "source_stale", "asset_id": asset_id,
                          "message": f"资产 {asset_id} 来源未就绪：{issue['action']}"})
     return {**result, "control_id": key, "recipe": recipe, "resolved_recipe": item, "asset_issues": issues,
-            "missing_parameters": missing, "instance": instance, "blockers": blockers, "measurements": measurements,
+            "missing_parameters": missing, "instance": None if blockers else instance,
+            "blockers": blockers, "measurements": measurements,
             "preview_status": "blocked" if blockers else "ready"}

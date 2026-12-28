@@ -272,14 +272,13 @@ class _ExpandedLayout(NamedTuple):
     control_sizes: dict
     unity_adaptation: dict
     allow_overlap: list
-    implicit_overlays: set
 
 
 def expand_preview_controls(state, nodes, *, control_states=None):
     """展开嵌套控件，保留依赖、设计尺寸、公开尺寸范围及内部适配。"""
     dependencies, control_sizes = {}, {}
     control_states = control_states or {}
-    adaptation, allow_overlap, implicit_overlays = {}, [], set()
+    adaptation, allow_overlap = {}, []
     count = 0
 
     def expand(node, scope, depth):
@@ -312,13 +311,11 @@ def expand_preview_controls(state, nodes, *, control_states=None):
             allow_overlap.append([f"{node_id}/{child_id}" for child_id in pair])
         group = {key: value for key, value in node.items() if key not in ("control_id", "parameters")}
         group.update(control_group(preview, node_id))
-        if "root_layout" not in preview and "allow_overlap" not in preview:
-            implicit_overlays.add(node_id)
         group["children"] = [expand(child, node_id, depth + 1) for child in preview["nodes"]]
         return group
 
     return _ExpandedLayout([expand(node, None, 1) for node in nodes], dependencies, control_sizes,
-                           adaptation, allow_overlap, implicit_overlays)
+                           adaptation, allow_overlap)
 
 
 def iter_page_preview_nodes(state, nodes):
@@ -387,10 +384,6 @@ def resolve_definition(state, definition, *, include_layout_tree=False, preview=
     result["nodes"], groups, baseline_groups = arrange_definition(result, control_sizes=expanded.control_sizes)
     if include_layout_tree:
         result["layout_tree"] = _layout_tree(definition["nodes"], result["nodes"], groups)
-    for group in groups:
-        if group["id"] in expanded.implicit_overlays:
-            # 未声明根布局的控件按绝对坐标叠放，保留实例与同级节点的重叠检查。
-            group["direction"] = "overlay"
     if groups:
         result["layout_groups"] = groups
     if baseline_groups:

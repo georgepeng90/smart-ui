@@ -4,7 +4,8 @@ from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from threading import Lock
 
-from .control_groups import _fixed_groups, match_group
+from .control_groups import _fixed_groups, match_sized_groups
+from .layout_constraints import control_size_matches
 from .projects import ProjectError, _identifier
 
 
@@ -111,12 +112,15 @@ class _ProjectIndex:
         self.pages = {}
         self.buckets = tuple(defaultdict(_Bucket) for _ in _MATCHES)
         self.control_versions = {}
-        self.controls_by_size = defaultdict(list)
+        self.fixed_controls = defaultdict(list)
+        self.ranged_controls = {}
+        self.size_candidates = {}
         self.matches = {}
 
     def _remove_page(self, layout_id, removed):
         _, groups = self.pages.pop(layout_id)
         for group in groups.values():
+            self.size_candidates.pop(group.size, None)
             for level, key in enumerate(group.keys):
                 bucket = self.buckets[level][key]
                 del bucket.members[group.location]
@@ -159,13 +163,30 @@ class _ProjectIndex:
         if versions != self.control_versions:
             self.control_versions = versions
             self.matches.clear()
-            self.controls_by_size.clear()
+            self.fixed_controls.clear()
+            self.ranged_controls.clear()
+            self.size_candidates.clear()
             for key, item in sorted(controls.items()):
-                self.controls_by_size[item["width"], item["height"]].append(key)
+                layout = item["layout"]
+                if layout["min_width"] == layout["max_width"] and layout["min_height"] == layout["max_height"]:
+                    self.fixed_controls[item["width"], item["height"]].append(key)
+                else:
+                    self.ranged_controls[key] = layout
+
+    def _controls_for_size(self, size):
+        if not self.ranged_controls:
+            return self.fixed_controls.get(size, ())
+        # 同尺寸的分组可能有大量不同文案。按页面实际用到的尺寸筛选一次，再分别比较节点。
+        if size not in self.size_candidates:
+            eligible = [key for key, layout in self.ranged_controls.items() if control_size_matches(layout, *size)]
+            eligible.extend(self.fixed_controls.get(size, ()))
+            self.size_candidates[size] = sorted(eligible)
+        return self.size_candidates[size]
 
     def _matching_controls(self, state, group):
         # 完全相同的分组只核对一次。不同图素和文案必须分别核对公开参数。
-        if group.size not in self.controls_by_size:
+        candidates = self._controls_for_size(group.size)
+        if not candidates:
             return []
         key = group.keys[0]
         if key not in self.matches:
@@ -173,10 +194,11 @@ class _ProjectIndex:
             definition = state["layouts"][layout_id]["definition"]
             scope = {"unity_adaptation": definition.get("unity_adaptation", {}),
                      "checks": {"allow_overlap": group.overlaps}}
+            groups = {node_id: group.node}
             matches = []
-            for control_id in self.controls_by_size[group.size]:
+            for control_id in candidates:
                 try:
-                    match_group(scope, node_id, control_id, state["unity_controls"][control_id], group=group.node)
+                    match_sized_groups(scope, groups, control_id, state["unity_controls"][control_id])
                 except ProjectError:
                     continue
                 matches.append(control_id)

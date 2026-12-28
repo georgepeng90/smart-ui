@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from smartui_mcp.control_groups import extract_group, match_group, replace_group, replace_groups
+from smartui_mcp.control_groups import extract_group, replace_group, replace_groups
 from smartui_mcp.layout_constraints import arrange_definition
 from smartui_mcp.page_layouts import expand_preview_controls, iter_layout_nodes, validate_definition
 from smartui_mcp.projects import ProjectError
@@ -76,7 +76,7 @@ def test_extract_preserves_direct_sources_and_only_explicitly_exposes_values():
     assert recipe["unity_adaptation"].keys() == {"sample.row", "sample.label"}
     assert recipe["nodes"] == page["nodes"][0]["children"]
     item = _resolve(definition, recipe)["entry"]
-    assert match_group(page, "sample", "entry", item)[0]["parameters"] == {}
+    assert replace_group(page, "sample", "entry", item)[1]["parameters"] == {}
     recipe["nodes"][0]["asset_id"] = "changed"
     recipe["unity_adaptation"]["sample.row"]["pivot"][0] = 1
     assert page == before
@@ -163,19 +163,19 @@ def test_matching_rejects_reordering_lost_children_adaptation_and_overlap_change
     row = page["nodes"][0]["children"][1]
     row["children"].reverse()
     with pytest.raises(ProjectError, match="sample.end"):
-        match_group(page, "sample", "entry", item)
+        replace_group(page, "sample", "entry", item)
     row["children"].pop()
     with pytest.raises(ProjectError, match="sample.row.children"):
-        match_group(page, "sample", "entry", item)
+        replace_group(page, "sample", "entry", item)
     for key, field, value in (("row", "annotate", True), ("row", "pivot", [1, 1]), ("label", "anchor_max", [0, 1])):
         page = _page()
         page["unity_adaptation"][f"sample.{key}"][field] = value
         with pytest.raises(ProjectError, match=f"sample.{key}.unity_adaptation.{field}"):
-            match_group(page, "sample", "entry", item)
+            replace_group(page, "sample", "entry", item)
     page = _page()
     page["checks"]["allow_overlap"].pop()
     with pytest.raises(ProjectError, match="sample.bg.*sample.row.*allow_overlap"):
-        match_group(page, "sample", "entry", item)
+        replace_group(page, "sample", "entry", item)
 
 
 @pytest.mark.parametrize(("parameters", "message"), [
@@ -202,7 +202,7 @@ def test_preserves_references_when_a_child_uses_the_reserved_root_id():
     assert recipe["slots"]["bg"]["node_id"] == "root.2"
     assert recipe["unity_adaptation"]["root.2"] == {"annotate": False}
     assert recipe["allow_overlap"] == [["sample.row", "root.2"]]
-    assert match_group(page, "sample", "entry", _resolve(definition, recipe)["entry"])[1]["root"] == "sample/root.2"
+    assert replace_group(page, "sample", "entry", _resolve(definition, recipe)["entry"])[2]["root"] == "sample/root.2"
     assert group["children"][0]["id"] == "root"
 
 
@@ -224,17 +224,21 @@ def test_rejects_unknown_or_non_fixed_groups_and_cross_boundary_rules():
         extract_group(page, "sample", "entry", {}, controls=_resolve())
 
 
-def test_implicit_root_overlay_must_not_disable_sibling_overlap_checks():
+def test_default_root_matches_absolute_and_requires_the_same_overlap_rules():
     definition, recipe = _extract(_page())
     del recipe["root_layout"], recipe["allow_overlap"]
     item = _resolve(definition, recipe)["entry"]
     page = _page()
+    with pytest.raises(ProjectError, match="sample.bg.*sample.row.*allow_overlap"):
+        replace_group(page, "sample", "entry", item)
     page["checks"]["allow_overlap"].pop()
-    with pytest.raises(ProjectError, match="sample.*allow_overlap"):
-        match_group(page, "sample", "entry", item)
-    page["nodes"][0]["children"].pop(0)
-    recipe["nodes"].pop(0)
-    assert match_group(page, "sample", "entry", _resolve(definition, recipe)["entry"])[0]["parameters"] == {}
+    assert replace_group(page, "sample", "entry", item)[1]["parameters"] == {}
+    page["nodes"][0]["layout"]["direction"] = "overlay"
+    for child in page["nodes"][0]["children"]:
+        del child["x"], child["y"]
+    page = validate_definition(**page)
+    with pytest.raises(ProjectError, match="sample.layout.direction"):
+        replace_group(page, "sample", "entry", item)
 
 
 def test_batch_replaces_selected_groups_together_and_keeps_page_level_rules():
@@ -279,7 +283,7 @@ def test_fixed_row_preserves_content_and_fill_sizes_and_only_allows_declared_tex
     assert definition["name"] == "entry" and definition["dependencies"] == []
     page["nodes"][0]["children"][1]["text"] = "多几个字"
     with pytest.raises(ProjectError, match="end.text"):
-        match_group(page, "line", "entry", fixed)
+        replace_group(page, "line", "entry", fixed)
     controls = _resolve(definition, recipe)
     result, instance, _ = replace_group(page, "line", "entry", controls["entry"])
     assert instance["parameters"] == {"value": "多几个字"}

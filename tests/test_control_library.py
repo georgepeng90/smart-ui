@@ -145,6 +145,24 @@ def test_search_and_inspect_resolve_inheritance_and_return_reusable_page_node(li
     assert saved["layout"]["definition"]["nodes"] == [changed["instance"]]
 
 
+def test_required_image_must_be_explicit_even_when_it_matches_the_default(exported_project):
+    projects, context = exported_project
+    root = context["project_root"]
+    store = UnityStore(projects)
+    public, drawing = image_control("button", required=True)
+    UnityBuildStore(store).define_recipe(root, None, "action", drawing, public)
+    before = snapshot(root)
+    blocked = store.inspect_control(root, "action", parameters={})
+    assert blocked["preview_status"] == "blocked" and blocked["instance"] is None
+    assert blocked["parameter_defaults"] == {"picture": "button"}
+    assert blocked["missing_parameters"] == ["picture"]
+    assert blocked["blockers"][0]["code"] == "missing_parameters"
+    checked = store.inspect_control(root, "action", parameters={"picture": "button"})
+    assert checked["preview_status"] == "ready" and checked["missing_parameters"] == []
+    assert checked["instance"]["parameters"] == {"picture": "button"}
+    assert snapshot(root) == before
+
+
 def test_registration_and_prefab_checks_do_not_imply_a_preview(tmp_path):
     root = tmp_path / "project"
     projects = ProjectStore()
@@ -183,10 +201,12 @@ def test_fixed_design_size_invalid_inputs_and_invalid_instance_parameters(librar
     assert store.search_reusable(root, "symbol", width=99, height=20)["controls"]["symbol"]["size_match"] is False
     result = store.inspect_control(root, "symbol", width=99, height=20)
     assert not result["size_match"] and result["preview_status"] == "blocked"
+    assert result["instance"] is None
     assert result["blockers"][0]["code"] == "size_mismatch" and "100×20" in result["blockers"][0]["message"]
     for parameters, text in (({"unknown": "A"}, "未公开"), ({"picture": 2}, "picture"), ({"picture": "gone"}, "gone")):
         invalid = store.inspect_control(root, "symbol", parameters=parameters)
         assert invalid["preview_status"] == "blocked" and text in invalid["blockers"][0]["message"]
+        assert invalid["instance"] is None
     assert snapshot(root) == before
 
 
@@ -200,6 +220,7 @@ def test_broken_image_only_blocks_instances_that_use_it(library):
     assert "SHA-256" in issue and result["controls"]["choice"]["asset_issues"]["alternate"]["file_issue"] == issue
     blocked = store.inspect_control(root, "choice")
     assert blocked["preview_status"] == "blocked" and "SHA-256" in blocked["blockers"][0]["message"]
+    assert blocked["instance"] is None
     assert store.inspect_control(root, "choice", parameters={"picture": "primary"})["preview_status"] == "ready"
     assert store.inspect_control(root, "wrapper")["preview_status"] == "ready"
     assert snapshot(root) == before
@@ -218,6 +239,7 @@ def test_stale_export_blocks_preview_even_when_file_is_intact(exported_project):
     issue = result["asset_issues"]["button"]
     assert issue["file_issue"] is None and issue["source_issue"]["reason"] == "component_inputs_changed"
     assert result["preview_status"] == "blocked" and result["blockers"][0]["code"] == "source_stale"
+    assert result["instance"] is None
     assert issue["source_issue"]["action"] in result["blockers"][0]["message"]
     assert snapshot(root) == before
 
@@ -245,10 +267,13 @@ def test_search_defers_font_checks_and_inspection_requires_explicit_text(typogra
         result = store.inspect_control(root, "label")
         assert result["preview_status"] == "blocked" and result["missing_parameters"] == ["caption"]
         assert result["blockers"][0]["code"] == "missing_parameters"
-        assert result["instance"]["parameters"] == {"caption": "A"}
-    assert store.inspect_control(root, "label", parameters={"caption": "A A"})["preview_status"] == "ready"
+        assert result["parameter_defaults"] == {"caption": "A"} and result["instance"] is None
+    checked = store.inspect_control(root, "label", parameters={"caption": "A A"})
+    assert checked["preview_status"] == "ready" and checked["instance"]["parameters"] == {"caption": "A A"}
     invalid = store.inspect_control(root, "label", parameters={"caption": "B"})
     assert invalid["preview_status"] == "blocked" and "缺少字符" in invalid["blockers"][0]["message"]
+    assert invalid["instance"] is None
     too_long = store.inspect_control(root, "label", parameters={"caption": "A" * 20})
     assert too_long["preview_status"] == "blocked" and "width" in too_long["blockers"][0]["message"]
+    assert too_long["instance"] is None
     assert snapshot(root) == before
