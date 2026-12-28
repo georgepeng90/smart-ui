@@ -26,4 +26,4 @@ description: 从已有页面识别和提取通用控件，为新页面选择、�
 3. 现有页面需要一起调整时，用上次保存返回的三个版本和 `project_replace_with_control` 处理选中的分组，去掉已经替换的代表分组。未获授权的其他页面保持原样。无法无损替换时按报错核对差异，保留确有独立用途的分组。
 4. 回到[页面组合](../page-composition/SKILL.md)，用 `project_page_dependencies` 找到受影响的页面并重建。用 `project_preview_layout_variants` 比较最小和最大可用尺寸、长译文与换图，按钮还需对比已声明的交互状态。调整公共控件前先看使用位置，单页变化优先改实例参数。
 
-控件可以先用于页面预览。需要交付预制体时，再按 [Unity 接入](../unity-integration/SKILL.md) 核对槽位、资源、预制体引用和实际工程中的显示。
+控件可以先用于页面预览。需要评估能否交付时，调用 `project_check_delivery` 同时传入控件和页面 ID，分开看静态预览和 Unity 构建条件。需要交付预制体时，再按 [Unity 接入](../unity-integration/SKILL.md) 核对槽位、资源、预制体引用和实际工程中的显示。

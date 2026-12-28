@@ -6,6 +6,8 @@ import json
 import re
 from uuid import uuid4
 
+from .delivery_checks import (binding_issues, font_issues, instance_issues, layout_issues, override_issues,
+                              pending_issues, sprite_issues)
 from .layout import ProjectLayout, UNITY_SPRITES
 from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
 from .unity import UnityStore, _contract, _fields
@@ -140,33 +142,15 @@ def _inspect_result_prefab(root, request, registry, target, item, sources):
     return file
 
 
-def _check_static_overrides(item, overrides, owner):
-    """嵌套实例和变体只覆盖属性，Editor 不会据此重新排列同级节点。"""
-    from .page_layouts import iter_layout_nodes
-
-    changes = [change for change in overrides if change["property"] in ("text", "text_style_id")]
-    if not changes:
-        return
-    measured = {node["id"]: node for node in iter_layout_nodes(item["nodes"]) if node.get("width") == "content"}
-    for change in changes:
-        child = measured.get(change["node_id"])
-        if child is not None and child[change["property"]] != change["value"]:
-            raise ProjectError(f"{owner} 覆盖了内容定宽节点 {child['id']} 的 {change['property']}，"
-                               "Unity 静态预制体无法随文字重排，请为可变文案设置固定宽度或 fill")
+def _require_clear(issues):
+    issue = next(issues, None)
+    if issue:
+        raise ProjectError(issue["message"])
 
 
 def _flat_nodes(state, definition, recipes, *, control=False):
     from .page_layouts import iter_layout_nodes, resolve_definition
-    identifiers = set()
-    for node in iter_layout_nodes(definition["nodes"]):
-        identifier = node["id"].casefold()
-        if identifier == "root":
-            raise ProjectError(f"Unity 节点 {node['id']} 使用了保留 ID root（不区分大小写）")
-        if identifier in identifiers:
-            raise ProjectError(f"Unity 节点 ID {node['id']} 重复（不区分大小写）")
-        identifiers.add(identifier)
-        if node.get("overflow") in ("shrink", "clip") or "max_lines" in node or node.get("layout", {}).get("align") == "baseline":
-            raise ProjectError(f"Unity 静态构建暂不支持节点 {node['id']} 的裁切、缩字、max_lines 或基线排列")
+    _require_clear(layout_issues(iter_layout_nodes(definition["nodes"])))
     layout = recipe_layout(definition) if control else definition
     resolved = resolve_definition(state, layout, include_layout_tree=True)
     if resolved.get("baseline_groups"):
@@ -179,12 +163,7 @@ def _flat_nodes(state, definition, recipes, *, control=False):
         for node in nodes:
             if node["kind"] == "control" and node["parameters"]:
                 source = state["unity_controls"][node["control_id"]]
-                changes = []
-                for key, value in node["parameters"].items():
-                    parameter = source["parameters"][key]
-                    slot = source["slots"][parameter["slot_id"]]
-                    changes.append({"node_id": slot["node_id"], "property": parameter["property"], "value": value})
-                _check_static_overrides(source, changes, f"控件实例 {node['id']}（{node['control_id']}）")
+                _require_clear(instance_issues(source, node))
             item = {key: deepcopy(node[key]) for key in (
                 "id", "kind", "width", "height", "asset_id", "text", "text_style_id", "align", "wrap", "overflow",
                 "control_id", "parameters") if key in node}
@@ -296,6 +275,9 @@ class UnityBuildStore:
         effective = self.unity._effective(registry, source)
         instances = {node["id"]: node for node in iter_layout_nodes(source["layouts"][page_id]["definition"]["nodes"])
                      if node["kind"] == "control"}
+        for instance, node in instances.items():
+            if node["control_id"] not in effective:
+                raise ProjectError(f"页面 {page_id}/{instance} 引用的控件不存在：{node['control_id']}")
         if bindings.keys() - instances.keys():
             raise ProjectError(f"页面 {page_id} bindings 引用了不存在的控件实例")
         for instance, values in bindings.items():
@@ -306,11 +288,7 @@ class UnityBuildStore:
                 if slots[slot]["kind"] not in ("content", "event", "data") or not isinstance(value, str) or not value.strip():
                     raise ProjectError(f"页面 {page_id}/{instance}/{slot} 必须是业务槽位的非空绑定键")
         if require_complete:
-            for instance, node in instances.items():
-                for slot, definition in effective[node["control_id"]]["slots"].items():
-                    if (definition["kind"] in ("content", "event", "data") and definition["required"]
-                            and slot not in bindings.get(instance, {})):
-                        raise ProjectError(f"页面 {page_id}/{instance}/{slot} 缺少必需业务绑定")
+            _require_clear(binding_issues(effective, instances, page_id, bindings))
         return deepcopy(bindings)
 
     def prepare(self, project_root, expected_revision, control_ids, page_ids, operation="plan", adopt_matching=False):
@@ -339,6 +317,7 @@ class UnityBuildStore:
             if adopt_matching:
                 request["adopt_matching"] = True
             layout = ProjectLayout(root)
+            _require_clear(pending_issues(layout, request, construction["recipes"]))
             request_path = layout.persistent_relative(f"{OPERATIONS}/{request_id}/request.json")
             record = {"schema_version": 1, "request_id": request_id, "operation": operation, "status": "prepared",
                       "request_sha256": _sha(_bytes(request)), "source_revision": source_revision,
@@ -441,7 +420,8 @@ class UnityBuildStore:
                 continue
             kind = recipe["kind"]
             if kind == "variant":
-                _check_static_overrides(resolved[effective[key]["base_control_id"]], recipe["overrides"], f"变体 {key}")
+                _require_clear(override_issues(resolved[effective[key]["base_control_id"]], recipe["overrides"],
+                                               f"变体 {key}"))
             nodes = [] if kind == "variant" else _flat_nodes(source, item, recipes, control=True)
             target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
                       "base_control_id": effective[key]["base_control_id"], "nodes": nodes,
@@ -479,6 +459,7 @@ class UnityBuildStore:
         resources = self.unity._sources(root, source, extra_assets, extra_styles, components)
         assets, fonts, font_inputs = resources["assets"], {}, {}
         for key, asset in assets.items():
+            _require_clear(sprite_issues(key, asset))
             asset.setdefault("geometry", None)
             asset["output_path"] = f"{UNITY_SPRITES}/{key}.png"
             if asset["path"].rpartition("/")[0].casefold() == UNITY_SPRITES.casefold():
@@ -489,10 +470,7 @@ class UnityBuildStore:
             asset["expected"] = {"sha256": _file_hash(layout, asset["output_path"]),
                                  "meta_sha256": _file_hash(layout, asset["output_path"] + ".meta")}
         for key, style in resources["text_styles"].items():
-            if key not in config["fonts"]:
-                raise ProjectError(f"Unity 字体映射缺少文字角色 {key}")
-            if style["stroke"] is not None or style["shadow"] is not None:
-                raise ProjectError(f"Unity 文字角色 {key} 的描边和投影尚不支持，不能忽略效果")
+            _require_clear(font_issues(config, key, style))
             fonts[key] = deepcopy(config["fonts"][key]) | {
                 field: deepcopy(style[field]) for field in ("font_size", "line_height", "letter_spacing", "fill")}
             font_inputs[key] = {"source_sha256": style["font_sha256"]}
@@ -666,6 +644,12 @@ class UnityBuildStore:
                     return {"request_id": request_id, "status": status, "error": message}
         return self.reconcile(project_root, request_id)
 
+    @staticmethod
+    def _recorded_result(path, record):
+        if not path.is_file() or _sha(data := path.read_bytes()) != record["result_sha256"]:
+            raise ProjectError(f"已核对的 Unity 结果文件缺失或摘要已改变：{path}")
+        return json.loads(data)
+
     def reconcile(self, project_root, request_id):
         root = self.projects._root(project_root)
         with self.projects._lock(root):
@@ -674,9 +658,7 @@ class UnityBuildStore:
                 raise ProjectError("尚未执行的请求不能 reconcile")
             path = ProjectLayout(root).persistent(f"{OPERATIONS}/{request_id}/result.json")
             if record["result_sha256"] is not None:
-                if not path.is_file() or _sha(data := path.read_bytes()) != record["result_sha256"]:
-                    raise ProjectError(f"已核对的 Unity 结果文件缺失或摘要已改变：{path}")
-                return {"request_id": request_id, "status": record["status"], "result": json.loads(data),
+                return {"request_id": request_id, "status": record["status"], "result": self._recorded_result(path, record),
                         "bindings": record["bindings"], "runtime_validation": "not_performed"}
             if not path.is_file():
                 return {"request_id": request_id, "status": record["status"], "error": "同一次请求尚无完整结果；不能据此重复执行"}

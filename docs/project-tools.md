@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.22.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.23.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -9,6 +9,7 @@ SmartUI PhotoCraft v0.22.0 管理参考、风格规则、文字规范、Python �
 | 操作 | 工具 | 使用方式 |
 | --- | --- | --- |
 | 建立和读取项目 | `project_create`、`project_context` | 建立项目。制作页面时用 `view="ui"` 查规范和索引，默认 `full` 读取完整制作资料 |
+| [检查交付条件和复验回执](unity-tools.md#检查交付条件和复验回执) | `project_check_delivery` | 按目标查看试排、工程依赖与实际复验回执是否匹配 |
 | [选择控件与图素](#查询可复用的控件与图素) | `project_search_reusable`、`project_inspect_control`、`project_find_repetitions` | 按用途查已有资源，试排指定控件，从重复分组中寻找待提取的组合 |
 | 登记并查看参考 | `project_add_reference`、`project_inspect_reference` | 保存原图并按需预览、裁切及取样 |
 | 保存风格 | `project_update_style` | 保存说明、规则、项目共用参数和参考引用 |

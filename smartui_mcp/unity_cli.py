@@ -38,19 +38,24 @@ class UnityCliClient:
 
     def inspect(self, project_root):
         project = Path(project_root).resolve()
+        registration, _ = self._inspect(project)
+        return {
+            "project_path": str(project),
+            "command": COMMAND_ID,
+            "available": registration is not None,
+            "registration": registration,
+        }
+
+    def _inspect(self, project):
         if not project.is_dir():
             raise UnityCliError(f"Unity 工程目录不存在：{project}")
-        response = self._run(project, "--query", COMMAND_ID, "--detail", "full")
-        data = response.get("data")
-        commands = data.get("commands") if isinstance(data, dict) else None
-        if response.get("success") is not True or not isinstance(commands, list) or any(
-            not isinstance(row, dict) for row in commands
-        ):
+        options = self._command_options(project)
+        result_only = "--result-only" in options
+        query = ("--query", COMMAND_ID, "--detail", "full") if {"--query", "--detail"} <= options else ()
+        response = self._run(project, *query, result_only=result_only)
+        commands = response["data"].get("commands")
+        if not isinstance(commands, list) or any(not isinstance(row, dict) for row in commands):
             raise UnityCliError(f"Unity CLI 命令目录缺少有效的 data.commands：{project}")
-        target = data.get("target")
-        reported_path = target.get("projectPath") if isinstance(target, dict) else None
-        if not isinstance(reported_path, str) or not Path(reported_path).is_absolute() or Path(reported_path).resolve() != project:
-            raise UnityCliError(f"Unity CLI 命令发现（{project}）返回的工程路径不匹配：{reported_path!r}", response=response)
         matches = [
             row for row in commands
             if row.get("name") == "run" and row.get("group") == "script" and row.get("package") == COMMAND_PACKAGE
@@ -66,42 +71,39 @@ class UnityCliClient:
                 matching = [row for row in parameters if row.get("name") == name]
                 if len(matching) != 1 or matching[0].get("type") != kind or matching[0].get("required") is not required:
                     raise UnityCliError(f"Unity CLI 命令 {COMMAND_ID} 的 {name} 参数定义不匹配（要求 {kind}）：{project}")
-        return {
-            "project_path": str(project),
-            "command": COMMAND_ID,
-            "available": registration is not None,
-            "registration": registration,
-        }
+        return registration, result_only
 
     def execute(self, project_root, request_path):
         project = Path(project_root).resolve()
         request = Path(request_path).absolute()
         if not request.is_relative_to(project) or request.resolve() != request or not request.is_file():
             raise UnityCliError(f"Unity 执行请求必须是工程目录 {project} 下的现有文件：{request}")
-        if not self.inspect(project)["available"]:
+        registration, result_only = self._inspect(project)
+        if registration is None:
             raise UnityCliError(f"目标 Unity Editor 未登记官方命令 {COMMAND_ID}：{project}")
         script = SCRIPT_DIRECTORY / SCRIPT_NAME
         if script.is_file():
-            return self._execute_script(project, request, script)
+            return self._execute_script(project, request, script, result_only)
         dispatched = False
         try:
             with TemporaryDirectory(prefix="smartui-unity-") as directory:
                 script = Path(directory) / SCRIPT_NAME
                 write_script(script)
                 dispatched = True
-                return self._execute_script(project, request, script)
+                return self._execute_script(project, request, script, result_only)
         except OSError as exc:
             raise UnityCliError(f"无法处理 SmartUI 构建脚本：{exc}", indeterminate=dispatched) from exc
 
-    def _execute_script(self, project, request, script):
+    def _execute_script(self, project, request, script, result_only):
         if script.resolve().is_relative_to(project / "Assets"):
             raise UnityCliError(f"SmartUI 构建脚本必须在工程 Assets 目录之外：{script}")
-        data = self._run(
+        response = self._run(
             project, COMMAND_ID, "--file", str(script), "--entry", SCRIPT_ENTRY,
             "--args", json.dumps([str(request)]), "--mode", "ephemeral",
-            "--timeout", str(self.timeout_seconds), executing=True,
+            "--timeout", str(self.timeout_seconds), executing=True, result_only=result_only,
         )
-        receipt = data.get("result")
+        execution = response if result_only else response["data"].get("result")
+        receipt = execution.get("result") if isinstance(execution, dict) else None
         if (
             not isinstance(receipt, dict)
             or receipt.keys() != {"request_id", "result_path", "status"}
@@ -111,20 +113,23 @@ class UnityCliClient:
         ):
             raise UnityCliError(
                 f"Unity CLI {COMMAND_ID} 缺少有效的 SmartUI 执行回执（{project}）",
-                indeterminate=True, response=data,
+                indeterminate=True, response=response,
             )
         return receipt
 
-    def _run(self, project, *arguments, executing=False):
-        argv = [
-            "unity", "--format", "json", "--no-banner", "--non-interactive",
-            "command", "--project-path", str(project), "--timeout", str(self.timeout_seconds), "--result-only",
-            *arguments,
-        ]
-        operation = COMMAND_ID if executing else "命令发现"
-        context = f"Unity CLI {operation}（{project}）"
+    def _command_options(self, project):
+        context = f"Unity CLI 命令选项检查（{project}）"
+        completed = self._invoke(["unity", "--no-banner", "command", "--help"], context)
+        help_text = completed.stdout.decode("utf-8", errors="replace")
+        options = {line.split(maxsplit=1)[0] for line in help_text.splitlines() if line.lstrip().startswith("--")}
+        if completed.returncode != 0 or "--project-path" not in options:
+            details = completed.stderr.decode("utf-8", errors="replace").strip() or help_text.strip()
+            raise UnityCliError(f"{context}失败，无法确认 --project-path 选项：{details}")
+        return options
+
+    def _invoke(self, argv, context, *, executing=False):
         try:
-            completed = subprocess.run(
+            return subprocess.run(
                 argv,
                 shell=False,
                 stdin=subprocess.DEVNULL,
@@ -136,11 +141,25 @@ class UnityCliClient:
         except OSError as exc:
             raise UnityCliError(f"{context}无法启动：{exc}") from exc
 
+    def _run(self, project, *arguments, result_only, executing=False):
+        argv = [
+            "unity", "--format", "json", "--no-banner", "--non-interactive",
+            "command", "--project-path", str(project), "--timeout", str(self.timeout_seconds),
+        ]
+        if result_only:
+            argv.append("--result-only")
+        argv.extend(arguments)
+        operation = COMMAND_ID if executing else "命令发现"
+        context = f"Unity CLI {operation}（{project}）"
+        completed = self._invoke(argv, context, executing=executing)
         try:
             response = json.loads(completed.stdout)
         except ValueError:
             response = None
-        if completed.returncode != 0 or (isinstance(response, dict) and response.get("success") is False):
+        data = response.get("data") if isinstance(response, dict) else None
+        cli_failed = isinstance(response, dict) and (response.get("success") is False or response.get("errors"))
+        script_failed = executing and isinstance(data, dict) and data.get("success") is False
+        if completed.returncode != 0 or cli_failed or script_failed:
             stderr = completed.stderr.decode("utf-8", errors="replace").strip()
             stdout = completed.stdout.decode("utf-8", errors="replace").strip()
             details = "\n".join(filter(None, (stdout, stderr)))
@@ -149,6 +168,26 @@ class UnityCliClient:
                 indeterminate=executing,
                 response=response,
             )
-        if not isinstance(response, dict):
-            raise UnityCliError(f"{context}返回了无效的 Unity CLI JSON 响应", indeterminate=executing)
+        # 命令目录始终含目标工程，只有脚本执行的 --result-only 响应省略了外层信息。
+        if executing and result_only and isinstance(response, dict):
+            return response
+        if not isinstance(data, dict) or response.get("success") is not True:
+            raise UnityCliError(
+                f"{context}返回了无效的 Unity CLI JSON 响应", indeterminate=executing, response=response,
+            )
+        expected = f"command {COMMAND_ID}" if executing else "command"
+        if response.get("command") != expected or (executing and data.get("command") != COMMAND_ID):
+            raise UnityCliError(
+                f"{context}返回的命令不匹配，command={response.get('command')!r}，data.command={data.get('command')!r}",
+                indeterminate=executing, response=response,
+            )
+        target = data.get("target")
+        reported_path = target.get("projectPath") if isinstance(target, dict) else None
+        if not isinstance(reported_path, str) or not Path(reported_path).is_absolute() or Path(reported_path).resolve() != project:
+            raise UnityCliError(
+                f"{context}返回的工程路径不匹配：{reported_path!r}",
+                indeterminate=executing, response=response,
+            )
+        if executing and data.get("success") is not True:
+            raise UnityCliError(f"{context}失败，未返回有效的执行状态", indeterminate=True, response=response)
         return response

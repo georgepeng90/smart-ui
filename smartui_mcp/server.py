@@ -149,7 +149,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
             "通过 PhotoCraft 无窗口引擎制作可编辑 .pcraft，项目程序先严格预检，再执行、保存重开并核验。"
             "局部修改使用计划节点 key。失败保留候选文件与请求记录，不自动重放写操作。"
             "制作页面先用 project_search_reusable 查控件和图素。缺少合适控件时，可从已有分组提取。"
-            "正式页面使用控件实例、独立图文和布局，技术检查不代表用户美术确认。"
+            "正式页面使用控件实例、独立图文和布局。用 project_check_delivery 检查预览和 Unity 构建条件，技术检查不代表用户美术确认。"
         ),
     )
 
@@ -537,9 +537,18 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         return await asyncio.to_thread(unity_builds.context, project_root)
 
     @server.tool()
+    async def project_check_delivery(project_root: str, control_ids: list[StrictStr] | None = None,
+                                     page_ids: list[StrictStr] | None = None,
+                                     verify_request_ids: list[StrictStr] | None = None) -> Any:
+        """只读检查控件和页面的静态试排及 Unity 构建条件，列出依赖、字体和绑定问题。可用 verify_request_ids 核对已有回执。不生成请求或启动 Unity。"""
+        from .delivery import check_delivery
+        return await asyncio.to_thread(check_delivery, unity_builds, project_root, control_ids or [], page_ids or [],
+                                       verify_request_ids=verify_request_ids)
+
+    @server.tool()
     async def project_configure_unity_build(project_root: str, expected_revision: StrictStr | None,
                                             config: dict[str, Any]) -> Any:
-        """配置 Assets 输出目录与 TMP 字体、材质映射；使用构建资料 revision，首次为 null。"""
+        """配置 TMP 字体和材质映射，使用构建资料 revision，首次为 null。"""
         return await asyncio.to_thread(unity_builds.configure, project_root, expected_revision, config)
 
     @server.tool()

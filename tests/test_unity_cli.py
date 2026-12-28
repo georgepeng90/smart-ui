@@ -31,7 +31,28 @@ args = sys.argv[2:]
 with Path(sys.argv[1]).open("a", encoding="utf-8") as log:
     log.write(json.dumps(args) + "\\n")
 case = os.environ["SMARTUI_TEST_CLI_CASE"]
-if "--detail" in args:
+mode = os.environ["SMARTUI_TEST_CLI_MODE"]
+if "--help" in args:
+    if case == "help_failed":
+        print("Command help unavailable", file=sys.stderr)
+        sys.exit(1)
+    if case == "help_invalid":
+        print("No command options")
+        sys.exit(0)
+    print("  --project-path <path>      Path to Unity project")
+    print("  --timeout <seconds>        Timeout in seconds")
+    if mode != "catalog":
+        print("  --query [term]             Search editor commands")
+        print("  --detail [level]           Listing detail")
+    if mode == "result_only":
+        print("  --result-only              Print command result")
+    else:
+        print("  --result-only-example      Different option")
+    sys.exit(0)
+target = Path(args[args.index("--project-path") + 1])
+data = {"target": {"projectPath": str(target)}}
+response = {"success": True, "command": "command", "data": data, "errors": [], "warnings": []}
+if "--file" not in args:
     if case == "discovery_failed":
         print(json.dumps({
             "success": False, "data": None,
@@ -55,15 +76,19 @@ if "--detail" in args:
         registration["package"] = "Project.Editor"
     if case == "wrong_parameter":
         registration["parameters"][0]["name"] = "path"
-    target = Path(args[args.index("--project-path") + 1])
     if case == "wrong_project":
-        target = target.parent / "Different Project"
-    commands = {"commands": [registration]}
-    if "--result-only" in args:
-        commands["target"] = {"projectPath": str(target)}
-        print(json.dumps({"success": True, "data": commands}))
-    else:
-        print(json.dumps(commands))
+        data["target"]["projectPath"] = str(target.parent / "Different Project")
+    data["commands"] = [registration]
+    if mode == "catalog":
+        data["commands"].insert(0, {"group": "script", "name": "eval", "parameters": []})
+    if case == "discovery_errors":
+        response["errors"] = [{"message": "Listing incomplete"}]
+    elif case == "wrong_listing":
+        response["command"] = "status"
+    elif case == "missing_commands":
+        del data["commands"]
+    elif case == "missing_discovery_target":
+        del data["target"]
 else:
     if case == "timeout":
         import time
@@ -82,20 +107,62 @@ else:
     assert "class PrefabBuild" in path.read_text(encoding="utf-8")
     receipt = {"request_id": "a" * 32, "result_path": "smart-ui/unity/operations/" + "a" * 32 + "/result.json",
                "status": "success"}
-    execution = {"result": receipt, "diagnostics": [], "compileMs": 16, "executeMs": 2}
+    execution = {
+        "result": receipt, "diagnostics": [], "compileMs": 16, "executeMs": 2, "assemblyName": "TestScript",
+    }
+    response["command"] = "command script run"
+    data.update({
+        "success": True, "command": "script run", "result": execution,
+        "parameters": {"file": str(path), "entry": args[args.index("--entry") + 1],
+                       "args": json.loads(args[args.index("--args") + 1]), "mode": "ephemeral"},
+    })
     if case == "wrong_id":
         receipt["request_id"] = "b" * 32
     elif case == "wrong_result":
         receipt["result_path"] = "another/result.json"
+    elif case == "build_failed":
+        receipt["status"] = "failed"
+    elif case == "invalid_status":
+        receipt["status"] = "unknown"
+    elif case == "wrong_execution_project":
+        data["target"]["projectPath"] = str(target.parent / "Different Project")
+    elif case == "missing_execution_target":
+        del data["target"]
+    elif case == "wrong_command":
+        response["command"] = "command script eval"
+    elif case == "wrong_inner_command":
+        data["command"] = "script eval"
+    elif case == "command_list":
+        response["command"] = "command"
+        response["data"] = {"commands": [], "target": data["target"]}
+    elif case == "outer_failure":
+        response["success"] = False
+        response["errors"] = [{"message": "Command rejected"}]
+    elif case == "missing_outer_success":
+        del response["success"]
+    elif case == "execution_errors":
+        response["errors"] = [{"message": "Execution incomplete"}]
     elif case == "inner_failure":
-        execution = {"success": False, "errors": [{"message": "Compilation failed"}]}
+        data["success"] = False
+        execution["diagnostics"] = [{"message": "Compilation failed"}]
+    elif case == "missing_inner_success":
+        del data["success"]
+    elif case == "missing_execution":
+        data["result"] = None
     elif case == "missing_receipt":
         execution["result"] = None
-    print(json.dumps(execution))
+    if case == "unexpected_format":
+        response = response if mode == "result_only" else execution
+    elif mode == "result_only" and case != "command_list":
+        response = execution
+        if case == "inner_failure":
+            response = {"success": False, "errors": [{"message": "Compilation failed"}]}
+print(json.dumps(response))
 """,
         encoding="utf-8",
     )
     monkeypatch.setenv("SMARTUI_TEST_CLI_CASE", "ok")
+    monkeypatch.setenv("SMARTUI_TEST_CLI_MODE", "catalog")
     original_run = subprocess.run
 
     def run_fake(argv, **options):
@@ -115,18 +182,24 @@ else:
     return UnityCliClient(), project, request, calls
 
 
-def test_discovers_then_executes_fixed_command(cli):
+@pytest.mark.parametrize("mode", ["result_only", "catalog", "query"])
+def test_discovers_then_executes_fixed_command(cli, monkeypatch, mode):
     client, project, request, calls = cli
+    monkeypatch.setenv("SMARTUI_TEST_CLI_MODE", mode)
     assert client.execute(project, request) == {
         "request_id": "a" * 32, "result_path": request.with_name("result.json").relative_to(project).as_posix(),
         "status": "success",
     }
-    discovery, execute = calls()
+    help_call, discovery, execute = calls()
+    assert help_call == ["--no-banner", "command", "--help"]
     common_args = [
         "--format", "json", "--no-banner", "--non-interactive",
-        "command", "--project-path", str(project), "--timeout", "180", "--result-only",
+        "command", "--project-path", str(project), "--timeout", "180",
     ]
-    assert discovery == [*common_args, "--query", "script run", "--detail", "full"]
+    if mode == "result_only":
+        common_args.append("--result-only")
+    query = [] if mode == "catalog" else ["--query", "script run", "--detail", "full"]
+    assert discovery == [*common_args, *query]
     script = Path(execute[execute.index("--file") + 1])
     assert script.is_absolute() and not script.is_relative_to(project)
     assert script.name == "SmartUIBuild.cs"
@@ -146,8 +219,15 @@ def test_dispatches_the_packaged_script_from_the_plugin(cli, monkeypatch, tmp_pa
     monkeypatch.setattr("smartui_mcp.unity_cli.SCRIPT_DIRECTORY", plugin)
 
     assert client.execute(project, request)["status"] == "success"
-    _, execute = calls()
+    _, _, execute = calls()
     assert execute[execute.index("--file") + 1] == str(script)
+
+
+def test_returns_a_valid_failed_build_receipt(cli, monkeypatch):
+    client, project, request, calls = cli
+    monkeypatch.setenv("SMARTUI_TEST_CLI_CASE", "build_failed")
+    assert client.execute(project, request)["status"] == "failed"
+    assert len(calls()) == 3
 
 
 @pytest.mark.parametrize("case", ["missing", "non_official"])
@@ -161,7 +241,20 @@ def test_inspection_reports_missing_registration(cli, monkeypatch, case):
     with pytest.raises(UnityCliError, match="未登记官方命令") as error:
         client.execute(project, request)
     assert not error.value.indeterminate
-    assert all("--detail" in call for call in calls())
+    assert all("--file" not in call for call in calls())
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [("help_failed", "Command help unavailable"), ("help_invalid", "无法确认 --project-path")],
+)
+def test_invalid_options_block_discovery(cli, monkeypatch, case, reason):
+    client, project, request, calls = cli
+    monkeypatch.setenv("SMARTUI_TEST_CLI_CASE", case)
+    with pytest.raises(UnityCliError, match=reason) as error:
+        client.execute(project, request)
+    assert not error.value.indeterminate
+    assert calls() == [["--no-banner", "command", "--help"]]
 
 
 @pytest.mark.parametrize(
@@ -170,6 +263,10 @@ def test_inspection_reports_missing_registration(cli, monkeypatch, case):
         ("wrong_parameter", "file 参数定义不匹配"),
         ("discovery_failed", "Not a Unity project"),
         ("wrong_project", "返回的工程路径不匹配"),
+        ("missing_discovery_target", "返回的工程路径不匹配"),
+        ("discovery_errors", "Listing incomplete"),
+        ("wrong_listing", "返回的命令不匹配"),
+        ("missing_commands", "缺少有效的 data.commands"),
     ],
 )
 def test_discovery_failure_blocks_dispatch(cli, monkeypatch, case, reason):
@@ -178,15 +275,24 @@ def test_discovery_failure_blocks_dispatch(cli, monkeypatch, case, reason):
     with pytest.raises(UnityCliError, match=reason) as error:
         client.execute(project, request)
     assert not error.value.indeterminate
-    assert len(calls()) == 1
+    assert len(calls()) == 2
+    assert all("--file" not in call for call in calls())
 
 
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
         ("timeout", "等待超时"), ("editor_failed", "Editor timed out"), ("malformed", "无效的 Unity CLI JSON"),
+        ("wrong_execution_project", "返回的工程路径不匹配"),
+        ("missing_execution_target", "返回的工程路径不匹配"),
+        ("missing_outer_success", "无效的 Unity CLI JSON"), ("unexpected_format", "无效的 Unity CLI JSON"),
+        ("wrong_command", "返回的命令不匹配"), ("wrong_inner_command", "返回的命令不匹配"),
+        ("command_list", "返回的命令不匹配"),
+        ("outer_failure", "Command rejected"), ("execution_errors", "Execution incomplete"),
+        ("missing_inner_success", "失败"), ("missing_execution", "缺少有效的 SmartUI 执行回执"),
         ("inner_failure", "Compilation failed"), ("missing_receipt", "缺少有效的 SmartUI 执行回执"),
         ("wrong_id", "缺少有效的 SmartUI 执行回执"), ("wrong_result", "缺少有效的 SmartUI 执行回执"),
+        ("invalid_status", "缺少有效的 SmartUI 执行回执"),
     ],
 )
 def test_execution_failure_preserves_diagnostics_and_does_not_retry(cli, monkeypatch, case, reason):
@@ -198,4 +304,25 @@ def test_execution_failure_preserves_diagnostics_and_does_not_retry(cli, monkeyp
     if case == "editor_failed":
         assert "Editor diagnostic" in str(error.value)
         assert error.value.response["errors"][0]["code"] == "COMMAND_FAILED"
-    assert len(calls()) == 2
+    if case == "inner_failure":
+        assert error.value.response["data"]["result"]["diagnostics"][0]["message"] == "Compilation failed"
+    assert len(calls()) == 3
+    assert sum("--file" in call for call in calls()) == 1
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("command_list", "缺少有效的 SmartUI 执行回执"), ("inner_failure", "Compilation failed"),
+        ("wrong_id", "缺少有效的 SmartUI 执行回执"), ("unexpected_format", "缺少有效的 SmartUI 执行回执"),
+    ],
+)
+def test_result_only_failure_never_replays_the_command(cli, monkeypatch, case, reason):
+    client, project, request, calls = cli
+    monkeypatch.setenv("SMARTUI_TEST_CLI_MODE", "result_only")
+    monkeypatch.setenv("SMARTUI_TEST_CLI_CASE", case)
+    with pytest.raises(UnityCliError, match=reason) as error:
+        client.execute(project, request)
+    assert error.value.indeterminate
+    assert len(calls()) == 3
+    assert sum("--file" in call for call in calls()) == 1

@@ -13,6 +13,7 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_define_unity_control` | 传入 `expected_revision`、`control_id`、完整 `definition`，定义或更新控件 |
 | `project_register_unity_prefab` | 传入 `expected_revision`、`control_id`、`path`、`guid`、`slot_bindings`，核对并登记实际文件 |
 | `project_prepare_unity_handoff` | 传入 `expected_revision`、`handoff_id`、`request`，检查来源与实例并生成清单 |
+| `project_check_delivery` | 按 `control_ids` 和 `page_ids` 批量检查静态试排和 Unity 构建条件，可用 `verify_request_ids` 核对指定的 Editor 复验回执 |
 | `project_unity_build_context` | 读取构建配置、制作定义、已解析的控件和请求状态 |
 | `project_configure_unity_build` | 传入 `expected_revision`、`config`，设置文字角色到现有 TMP 字体资源及材质的映射 |
 | `project_define_unity_recipe` | 传入 `expected_revision`、`control_id`、`recipe`；同时修改公开接口或状态时，一并传完整 `definition` 和 `expected_registry_revision`，原子保存两份资料 |
@@ -27,15 +28,29 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 
 目录登记和静态交付清单使用 schema 1。当前清单位于 `smart-ui/unity/handoffs/<handoff_id>.json`，同 ID 重新准备时保存当前结果。工具维护 `smart-ui/docs/unity-controls.md`，其中展示使用约定、预制体及使用位置。修改说明、接口或登记须通过工具。目录文档缺失或有手工修改时，仍可读取目录，后续目录写入会重新生成文档。重新准备同一 ID 的静态交付前，工具会检查该清单的文件、摘要和请求，拒绝覆盖异常清单。其他清单文件的缺失或改动不阻止当前操作。工程持久化资料随 Git 保存。
 
+## 检查交付条件和复验回执
+
+`project_check_delivery` 接受 `control_ids`、`page_ids` 中的一项或两项，至少选一个目标。可先在设计项目中检查页面，不需要安装 Unity。它只在内存中检查构建条件，不写入预览、操作记录或工程资源。不同目标分别报告问题。
+
+```json
+{"control_ids":["button.primary"],"page_ids":["home","offers"]}
+```
+
+- `preview_status` 为 `ready` 时，当前设计或页面的静态排版、图像来源和文字测量已通过。`blocked` 时查看 `preview_issues`。试排使用控件本身的默认内容，带参数的具体用例另用 `project_inspect_control` 和页面场景验证。
+- `unity_status` 为 `ready_to_plan` 表示可单独准备该目标的构建计划。`blocked` 时查看 `unity_issues` 中的节点、槽位、文字角色和问题说明。尚未登记的控件会阻止所引用页面的构建，先按 `dependency_control_ids` 确认需要处理的依赖。多个目标的只读检查不会假定另一个目标已经构建。
+- `external_reference` 表示外部预制体的文件和登记关系通过核对，预览仍须逐项检查。`registered_only` 表示已登记文件但没有制作定义，只可核对登记信息。两者都不通过生成器改写。
+- 如需核实此前的工程复验，传入一个或多个成功执行 `verify` 时返回的请求 ID 组成的 `verify_request_ids`。只在当前构建目标、资源、绑定、相关文件摘要与已核对回执一致时，结果才包含 `matched_verify_request_ids`。无效或不匹配的请求列入 `verification_issues`。未指定时不搜索历史回执。
+- 返回的 `revision` 属于构建资料，`source_revision` 和 `registry_revision` 分别属于项目与控件目录。此次检查的 `unity_execution` 和 `runtime_validation` 都是 `not_performed`。仍应核对 Editor 的实际计划、正式预制体和游戏运行效果。
+
 ## 检查目标工程的 Unity CLI 能力
 
-在目标 Unity 6 工程的当前目录和分支操作。工程须启用 Force Text 资源序列化，已具备 Unity Pipeline 的 `script run` 能力及 uGUI、TextMeshPro 和 Newtonsoft JSON。运行构建时 Editor 须处于空闲的编辑模式。用以下命令核对所选工程的命令目录。
+在目标 Unity 6 工程的当前目录和分支操作。工程须启用 Force Text 资源序列化，已具备 Unity Pipeline 的 `script run` 能力及 uGUI、TextMeshPro 和 Newtonsoft JSON。运行构建时 Editor 须处于空闲的编辑模式。先运行 `unity --no-banner command --help` 确认命令选项。支持结果选项与筛选时，可用以下命令核对工程的命令目录。
 
 ```powershell
 unity --format json --no-banner --non-interactive command --project-path "<Unity 工程绝对路径>" --result-only --query "script run" --detail full
 ```
 
-SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册的 `script run`。使用支持 `--query` 和 `--result-only` 的 CLI。查询只取匹配的命令，核对工程路径、命令来源及参数。执行时从 `result` 读取请求 ID、结果路径和状态。直接调用时，将带空格的命令名作为一个参数传给 `unity command`。Unity Pipeline 接收插件随附的固定 C# 脚本，在内存中编译，并把请求路径作为 JSON 参数交给固定静态入口。构建使用 Unity 原生 API 导入资源、保存预制体及核对受管属性。构建脚本位于工程 `Assets` 之外，工程依赖由项目维护。必需的命令、程序集或字体材质缺失时，工具明确报错。
+SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册的 `script run`。工具先从 `command --help` 读取可用选项。`--query` 与 `--detail` 同时可用时只查匹配命令，否则读取完整目录。无论采用哪种格式，都先核对工程路径、命令来源和参数。支持 `--result-only` 时使用该选项并从 `result` 读取回执，否则核对完整响应中的命令和工程，再从 `data.result.result` 读取回执。执行只发起一次，工具按请求 ID、结果路径和状态核验返回值。直接调用时，将带空格的命令名作为一个参数传给 `unity command`。Unity Pipeline 接收插件随附的固定 C# 脚本，在内存中编译，并把请求路径作为 JSON 参数交给固定静态入口。构建使用 Unity 原生 API 导入资源、保存预制体及核对受管属性。构建脚本位于工程 `Assets` 之外，工程依赖由项目维护。必需的命令、程序集或字体材质缺失时，工具明确报错。
 
 ## 定义控件
 
@@ -168,11 +183,11 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 | `apply` | 构建和保存需要写入的对象，重新加载并核对真实资源 |
 | `verify` | 复验当前资源和引用关系。共用 PNG 首次导出或内容变化后，先运行普通 `apply` 导入当前内容，再执行 `verify` 或使用 `adopt_matching` |
 
-构建请求和结果使用 schema 2。请求中的相对路径字段 `data_root` 固定为 `smart-ui`，`project_file` 为 `smart-ui/project.json`，用于识别资料目录和项目索引。请求、状态与结果保存在 `smart-ui/unity/operations/<request_id>/` 的 `request.json`、`operation.json` 和 `result.json`。Editor 为各目标保存成功基线及未完成写入记录，位置为 `smart-ui/unity/import-state/`。页面的直接摘要覆盖背景颜色、本页排列、显式参数和直接资源属性；继承的控件声明及资源内容变化进入依赖摘要，可触发复验。业务绑定保存在项目资料中。
+请求中的相对路径字段 `data_root` 固定为 `smart-ui`，`project_file` 为 `smart-ui/project.json`，用于识别资料目录和项目索引。请求、状态与结果保存在 `smart-ui/unity/operations/<request_id>/` 的 `request.json`、`operation.json` 和 `result.json`。Editor 为各目标保存成功基线及未完成写入记录，位置为 `smart-ui/unity/import-state/`。页面的直接摘要覆盖背景颜色、本页排列、显式参数和直接资源属性；继承的控件声明及资源内容变化进入依赖摘要，可触发复验。业务绑定保存在项目资料中。
 
 结果按实例 ID 和槽位 ID 记录嵌套槽位。每条记录包含当前预制体中实例排列容器的 `scope_file_id`，以及槽位来源预制体的 `control_id`、`guid` 和 `file_id`。两个同源实例可共享来源身份，各自在当前预制体中使用不同的实例容器。Editor 保存重开后核对各实例范围内的目标对象，SmartUI 再核对本地容器和已登记的来源。
 
-Unity Editor 构建请求与回执使用 `schema_version=3`，其中每个控件都携带公开的 `layout`。在更换构建工具之前，通过 `project_unity_build_context` 检查 `operations`，对 `running`、`indeterminate` 或 `reconcile_required` 的记录，先用发起执行的工具核对原回执。已执行的请求不得删除或重放。
+Unity Editor 构建请求与回执使用 `schema_version=3`，其中每个控件都携带公开的 `layout`。准备前会检查本次使用的页面、控件和 Sprite 是否存在 `.pending` 记录。出现标记时暂停写入并核对原请求。在更换构建工具之前，通过 `project_unity_build_context` 检查 `operations`，对 `running`、`indeterminate` 或 `reconcile_required` 的记录，先用发起执行的工具核对原回执。已执行的请求不得删除或重放。
 
 构建请求只能执行一次。准备后若制作资料、控件目录或构建资料的版本变化，工具复核所选目标、依赖及页面业务绑定。执行前还核对请求中的预期文件状态。执行后按目标路径、直接和依赖摘要、控件登记与实际回执核对，允许本次构建写入目标文件。即使资料版本未变，登记前仍会核对本次引用但未参与写入的预制体文件。无关页面或控件的修改不会阻断执行或登记。执行前发现相关输入已改变时，核对差异并重新准备。执行后发现冲突时，先处理冲突，再核对原请求。部分成功时只登记已核对的产物。
 
@@ -182,7 +197,11 @@ Unity Editor 构建请求与回执使用 `schema_version=3`，其中每个控件
 
 页面实例变宽或变高时，绝对定位的内部子节点按 `unity_adaptation` 中的锚点响应父级尺寸变化。未指定时保持左上角和原宽高。行、列和叠放分组根据剩余空间重新排列。准备 Unity 请求会逐层比对实际图像矩形和文字位置，检查静态锚点能否复现该尺寸下的排版。浏览器按边取整，单边差异允许半个像素。无法复现时按报错的实例路径修正锚点、缩放方式或尺寸。此检查只覆盖所请求的布局，不保证运行中任意尺寸都能重排。
 
-当前构建以固定参考尺寸生成 uGUI 预制体、Sprite、TextMeshPro 文字和标准 Button，并映射页面声明的锚点与枢轴。文字支持固定字号、填色、行高、字距、水平对齐和换行，溢出策略须为 `error`。缩字、裁切、最大行数、基线排列、描边和投影待后续适配。图像实例参数和变体换图要求源图与替换图的几何和尺寸一致。已生成预制体支持调整受管属性、页面排列和显式参数。增删节点、改变父级、更换嵌套来源、修改 Button 目标或公开槽位时，需要单独迁移。
+浏览器会先裁出切片区域再缩放。Unity 双线性采样可能在切片交界处读到相邻颜色，线性色彩空间下的半透明混合也可能与浏览器不同。请在目标工程复核固定边、切片交界和透明边缘，以实际渲染判断外观。
+
+Sprite 的源文件须为 PNG，宽高均不能超过 16384 像素。登记的 JPEG 和 WebP 可先用于设计预览，准备工程请求时须提供实际的 PNG。
+
+当前构建以固定参考尺寸生成 uGUI 预制体、Sprite、TextMeshPro 文字和标准 Button，并映射页面声明的锚点与枢轴。文字支持固定字号、填色、行高、字距、水平对齐和换行，溢出策略须为 `error`。无换行符且 `wrap=false` 的单行文字可以保留 `max_lines=1`。多行上限、缩字、裁切、基线排列、描边和投影待后续适配。图像实例参数和变体换图要求源图与替换图的几何和尺寸一致。已生成预制体支持调整受管属性、页面排列和显式参数。增删节点、改变父级、更换嵌套来源、修改 Button 目标或公开槽位时，需要单独迁移。
 
 准备请求返回所选页面的 `reference_size_checks`，按项目设置报告 `match`、`different` 或 `not_configured`。
 交付时按[检查清单](ui-delivery-checklists.md)记录已明确允许的尺寸例外及运行结果。人工修改受管属性后，

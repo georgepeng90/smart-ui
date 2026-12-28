@@ -64,7 +64,7 @@ def _check_button_states(images, node, button, expected):
             raise ProjectError(f"{label} 的显示矩形或切片与正常状态不一致，Unity 切换状态时无法调整布局")
 
 
-def check_static_sizes(state, recipes, resolved):
+def check_static_sizes(state, recipes, resolved, *, preview=None):
     """只为改过尺寸的控件解析一次设计尺寸，并按各实例的实际父级逐层核对。"""
     controls = state["unity_controls"]
     references = {}
@@ -90,7 +90,7 @@ def check_static_sizes(state, recipes, resolved):
             actual = _rectangles(resolved)
             images_by_id = {node["id"]: node for node in resolved["nodes"] if node["kind"] == "image"}
         if key not in references:
-            design = resolve_definition(state, recipe_layout(item))
+            design = resolve_definition(state, recipe_layout(item), preview=preview)
             references[key] = _rectangles(design)
         original = references[key]
 

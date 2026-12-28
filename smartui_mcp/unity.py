@@ -156,9 +156,6 @@ class UnityStore:
 
     @staticmethod
     def _slot_sources(registry, effective, control_id, local):
-        slots = effective[control_id]["slots"]
-        if not isinstance(local, dict) or set(local) - slots.keys():
-            raise ProjectError(f"控件 {control_id} 的 slot_bindings 含未公开槽位")
         base_id = registry["controls"][control_id]["definition"]["base_control_id"]
         inherited = {}
         if base_id is not None:
@@ -166,6 +163,12 @@ class UnityStore:
             if base is None:
                 raise ProjectError(f"请先登记基础控件 {base_id} 的预制体")
             inherited = base["slot_sources"]
+        return UnityStore.resolve_slot_sources(control_id, effective[control_id]["slots"], local, inherited)
+
+    @staticmethod
+    def resolve_slot_sources(control_id, slots, local, inherited):
+        if not isinstance(local, dict) or set(local) - slots.keys():
+            raise ProjectError(f"控件 {control_id} 的 slot_bindings 含未公开槽位")
         result = {}
         for slot in slots:
             if slot in local:

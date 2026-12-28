@@ -23,7 +23,7 @@ TOOL_NAMES = {
     "photocraft_status", "photocraft_inspect_document", "photocraft_preview",
     "project_create", "project_context", "project_add_reference", "project_inspect_reference",
     "project_update_style", "project_update_typography", "project_update_ui_settings",
-    "project_check_localization", "project_compare_unity_screenshot",
+    "project_check_delivery", "project_check_localization", "project_compare_unity_screenshot",
     "project_set_public_images", "project_search_reusable", "project_inspect_control", "project_find_repetitions",
     "project_extract_control", "project_replace_with_control",
     "project_define_component", "project_draw_component",
@@ -202,6 +202,12 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                     bindings = {"panel-instance": {"content": "home.content"}}
                     bound = await call("project_set_unity_bindings", expected_revision=defined["revision"],
                                        page_id="home", bindings=bindings)
+                    readiness = await call("project_check_delivery", control_ids=["panel"], page_ids=["home"])
+                    self.assertEqual(readiness["controls"]["panel"]["unity_status"], "ready_to_plan")
+                    self.assertEqual(readiness["pages"]["home"]["preview_status"], "ready")
+                    self.assertEqual(readiness["pages"]["home"]["unity_status"], "blocked")
+                    self.assertEqual(readiness["pages"]["home"]["dependency_control_ids"], ["panel"])
+                    self.assertEqual((await call("project_unity_build_context"))["operations"], [])
                     prepared = await call("project_prepare_unity_build", expected_revision=bound["revision"],
                                           control_ids=["panel"], page_ids=[])
                     self.assertEqual(prepared["status"], "prepared")
