@@ -35,6 +35,36 @@ class ControlTarget(BaseModel):
     node_id: StrictStr
 
 
+class DesignImage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: StrictStr
+    source_path: StrictStr
+    provenance: dict[str, Any]
+    geometry: dict[str, Any] | None = None
+
+
+class DesignSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: StrictStr
+    version: StrictStr
+
+
+class DesignLayout(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: StrictStr
+    width: StrictInt
+    height: StrictInt
+    background: StrictStr
+    nodes: list[dict[str, Any]]
+    safe_area: dict[str, Any] | None = None
+    checks: dict[str, Any] | None = None
+    unity_adaptation: dict[str, Any] | None = None
+    source: DesignSource | None = None
+
+
 class CompositionNodeBase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -149,6 +179,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
             "通过 PhotoCraft 无窗口引擎制作可编辑 .pcraft，项目程序先严格预检，再执行、保存重开并核验。"
             "局部修改使用计划节点 key。失败保留候选文件与请求记录，不自动重放写操作。"
             "制作页面先用 project_search_reusable 查控件和图素。缺少合适控件时，可从已有分组提取。"
+            "已有可编辑设计资料时，用 project_import_design 预演图像和页面批量导入。"
             "正式页面使用控件实例、独立图文和布局。用 project_check_delivery 检查预览和 Unity 构建条件，技术检查不代表用户美术确认。"
         ),
     )
@@ -368,10 +399,27 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
 
     @server.tool()
     async def project_register_image(project_root: str, expected_revision: str, asset_id: StrictStr,
-                                     name: StrictStr, source_path: StrictStr, provenance: dict) -> Any:
-        """登记或覆盖同一 asset_id 的当前图像；保留真实来源。generated/edited 必须填写实际 tool/prompt，imported 必须填写 description。"""
+                                     name: StrictStr, source_path: StrictStr, provenance: dict,
+                                     geometry: dict[str, Any] | None = None) -> Any:
+        """登记图像及可选的内容框和切片 geometry。generated/edited 必须填写实际 tool/prompt，imported 必须填写 description。"""
         return await asyncio.to_thread(projects.register_image, project_root, expected_revision,
-                                       asset_id, name, source_path, provenance)
+                                       asset_id, name, source_path, provenance, geometry=geometry)
+
+    @server.tool()
+    async def project_import_design(
+        project_root: str, expected_revision: StrictStr, layouts: dict[StrictStr, DesignLayout],
+        images: dict[StrictStr, DesignImage] | None = None, operation: Literal["plan", "apply"] = "plan",
+        replace_layout_ids: list[StrictStr] | None = None, replace_image_ids: list[StrictStr] | None = None,
+        expected_plan_sha256: StrictStr | None = None,
+    ) -> Any:
+        """批量接收可编辑页面和本地图像。默认预演，变更已有内容须指定替换 ID。带图 apply 须将预演返回的 plan_sha256 传给 expected_plan_sha256。"""
+        from .design_import import import_design
+        return await asyncio.to_thread(
+            import_design, projects, project_root, expected_revision,
+            {key: item.model_dump(exclude_none=True) for key, item in layouts.items()},
+            {key: item.model_dump(exclude_none=True) for key, item in (images or {}).items()},
+            operation=operation, replace_layout_ids=replace_layout_ids, replace_image_ids=replace_image_ids,
+            expected_plan_sha256=expected_plan_sha256)
 
     @server.tool()
     async def project_export_assets(project_root: str, expected_revision: str, component_id: StrictStr,

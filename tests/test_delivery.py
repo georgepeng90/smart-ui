@@ -14,6 +14,7 @@ from smartui_mcp.unity_builds import CONSTRUCTION, UnityBuildStore
 from test_compositions import text_node
 from test_control_library import snapshot
 from test_control_pages import control
+from test_export_workflow import export_item
 from test_page_layouts import image_node, label, project_font, save, typography_spec
 from test_review_workflow import record_sample_run
 from test_unity import BUTTON_GUID, BUTTON_PATH, WRAPPER_GUID, WRAPPER_PATH, write_prefab
@@ -138,6 +139,60 @@ def test_preview_follows_actual_instance_images_and_their_sources(builder_projec
     page = check_delivery(builder, root, [], ["screen"])["pages"]["screen"]
     assert page["preview_status"] == "blocked" and "SHA-256" in page["preview_issues"][0]["message"]
     assert any(item.get("asset_id") == "other" and item["code"] == "asset_file" for item in page["unity_issues"])
+
+
+@pytest.mark.parametrize("difference", ["width", "height", "mode", "content_rect", "borders"])
+def test_incompatible_sprite_parameter_blocks_the_request_before_unity_writes(builder_project, tmp_path, difference):
+    root, store, builder, cli = builder_project
+    define_image(builder, root, "button", parameter=True)
+    source = tmp_path / "replacement.png"
+    size = (8 + int(difference == "width"), 6 + int(difference == "height"))
+    with Image.new("RGB", size, "blue") as art:
+        art.save(source)
+    geometry = export_item()["geometry"]
+    if difference == "mode":
+        geometry = {"mode": "stretch", "content_rect": geometry["content_rect"]}
+    elif difference == "content_rect":
+        geometry["content_rect"]["x"] = 0
+    elif difference == "borders":
+        geometry["borders"]["left"] += 1
+    store.register_image(root, store.context(root)["revision"], "other", "替代图", str(source),
+                         {"kind": "imported", "description": "合成图像"}, geometry)
+    save(store, store.context(root), [control("tile", "button", x=0, y=0, width=18, height=12,
+                                             parameters={"art": "other"})])
+    before = snapshot(root)
+    report = check_delivery(builder, root, [], ["screen"])["pages"]["screen"]
+    assert report["preview_status"] == "ready" and report["unity_status"] == "blocked"
+    issue = next(item for item in report["unity_issues"] if item["code"] == "sprite_override_geometry")
+    assert (issue["page_id"], issue["instance_id"], issue["node_id"]) == ("screen", "tile", "bg")
+    assert (issue["original_asset_id"], issue["asset_id"]) == ("button", "other")
+    assert difference in issue["differences"]
+    with pytest.raises(ProjectError, match=f"tile.*bg.*other.*button.*{difference}"):
+        prepare(builder, root, [], ["screen"])
+    assert snapshot(root) == before and not cli.calls
+
+
+def test_variant_compares_replacement_with_base_and_normalizes_implicit_contain(builder_project, tmp_path):
+    root, store, builder, cli = builder_project
+    context = store.context(root)
+    for key, mode in [("base", None), ("same", "contain"), ("other", "stretch")]:
+        source = tmp_path / f"{key}.png"
+        with Image.new("RGB", (8, 6), "blue") as art:
+            art.save(source)
+        geometry = {"mode": mode, "content_rect": {"x": 0, "y": 0, "width": 8, "height": 6}} if mode else None
+        context = store.register_image(root, context["revision"], key, key, str(source),
+                                       {"kind": "imported", "description": "合成图像"}, geometry)
+    drawing = recipe(image_node("bg", asset_id="base", x=0, y=0))
+    current = builder.define_recipe(root, builder.context(root)["revision"], "card", drawing, definition())
+    for key in ["same", "other"]:
+        variant = {"kind": "variant", "overrides": [{"node_id": "bg", "property": "asset_id", "value": key}]}
+        current = builder.define_recipe(root, current["revision"], key, variant, definition(base_control_id="card"),
+                                        expected_registry_revision=current["registry_revision"])
+    before = snapshot(root)
+    with pytest.raises(ProjectError, match="变体 other.*bg.*mode"):
+        prepare(builder, root, ["card", "other"])
+    assert snapshot(root) == before and not cli.calls
+    assert prepare(builder, root, ["card", "same"], operation="plan")["status"] == "prepared"
 
 
 def test_external_references_check_files_and_dependencies_without_generating_prefabs(builder_project):

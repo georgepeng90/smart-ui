@@ -776,8 +776,11 @@ def test_explicit_asset_parameter_is_collected_and_pixel_change_only_affects_dep
     provenance = {"kind": "imported", "description": "测试替换图像"}
 
     def replace_image(color):
-        Image.new("RGB", (18, 12), color).save(source)
-        store.register_image(root, store.context(root)["revision"], "alternate", "替换图像", str(source), provenance)
+        original = store.get_image(root, "button")["image"]
+        with Image.new("RGB", (original["width"], original["height"]), color) as image:
+            image.save(source)
+        store.register_image(root, store.context(root)["revision"], "alternate", "替换图像", str(source),
+                             provenance, geometry=original["geometry"])
 
     replace_image("red")
     save(store, store.context(root), [

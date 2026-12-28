@@ -402,8 +402,8 @@ async def project_session(parameters):
             yield session
 
 
-async def call_tool(session, name, *, image=False, **arguments):
-    result = await session.call_tool(name, arguments)
+async def call_tool(session, tool_name, *, image=False, **arguments):
+    result = await session.call_tool(tool_name, arguments)
     assert not result.isError, result.content
     payload = json.loads(result.content[0].text)
     if image:

@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from PIL import Image
 
-from .layout import SCHEMA_MIGRATION_BACKUPS, UNITY_SPRITES, ProjectLayout, map_state_paths
+from .layout import SCHEMA_MIGRATION_BACKUPS, UNITY_SPRITES, ProjectLayout, map_state_paths, require_storage_name
 
 
 class ProjectError(RuntimeError):
@@ -157,8 +157,8 @@ class ProjectStore:
             totals[kind] = len(keys)
             return {key: fields(entries[key]) for key in sorted(keys)[offset:offset + limit]}
 
-        pages = select("layouts", state["layouts"], lambda entry: {
-            "name": entry["name"], "width": entry["definition"]["width"], "height": entry["definition"]["height"]})
+        from .design_sources import layout_summary
+        pages = select("layouts", state["layouts"], layout_summary)
         components = select("components", state["components"], lambda entry: {
             "name": entry["name"], "usage": entry["spec"].get("usage")})
         typography = state["typography"]
@@ -586,7 +586,7 @@ class ProjectStore:
             raise ProjectError(f"视觉检查记录不存在：{check_id}")
         return {"project_root": context["project_root"], "revision": context["revision"], "visual_check": record}
 
-    def register_image(self, project_root, expected_revision, asset_id, name, source_path, provenance):
+    def register_image(self, project_root, expected_revision, asset_id, name, source_path, provenance, geometry=None):
         from .image_assets import register_image_file, verify_image_record
         root = self._root(project_root)
         _identifier(asset_id, "asset_id")
@@ -600,11 +600,14 @@ class ProjectStore:
                 verify_image_record(previous)
                 if previous["provenance"]["kind"] == "component_export":
                     raise ProjectError("正式导出资产应通过导出工具更新")
+                if geometry is None:
+                    geometry = previous.get("geometry")
             def commit(record):
                 state["images"][asset_id] = record
                 return self._write(root, state)
 
-            context = register_image_file(str(root), state["paths"], asset_id, name, source_path, provenance, commit=commit)
+            context = register_image_file(str(root), state["paths"], asset_id, name, source_path, provenance,
+                                          geometry=geometry, commit=commit)
             return {"project_root": str(root), "revision": context["revision"], "image": context["data"]["images"][asset_id]}
 
 
@@ -746,7 +749,11 @@ class ProjectStore:
                                              checks=checks, unity_adaptation=unity_adaptation)
             resolve_definition(state, definition)
             digest = spec_sha256(definition)
-            state.setdefault("layouts", {})[layout_id] = {"id": layout_id, "name": name, "definition": definition, "sha256": digest}
+            page = {"id": layout_id, "name": name, "definition": definition, "sha256": digest}
+            previous = state["layouts"].get(layout_id)
+            if previous and "source" in previous:
+                page["source"] = previous["source"]
+            state["layouts"][layout_id] = page
             suggestions = self._repetitions.suggestions(root, state, layout_id)
             result = self._layout_result(self._write(root, state), layout_id)
             return {**result, "reuse_suggestions": suggestions}
@@ -1135,7 +1142,10 @@ class ProjectStore:
                         validate_usage(component["spec"]["usage"])
                     except ValueError as error:
                         raise ProjectError(f"组件 {component_id}：{error}") from error
+            from .design_sources import validate_source
             for key, page in state["layouts"].items():
+                if "source" in page:
+                    validate_source(page)
                 if page["sha256"] != spec_sha256(page["definition"]):
                     raise ProjectError(f"页面布局定义摘要不一致：{key}")
             resolved = map_state_paths(state, layout.resolve)
@@ -1352,11 +1362,16 @@ class ProjectStore:
 
     @staticmethod
     def _check_id_collision(records, identifier, field):
+        if field in ("asset_id", "layout_id"):
+            try:
+                require_storage_name(identifier, field)
+            except ValueError as error:
+                raise ProjectError(str(error)) from error
         for existing in records:
             if existing != identifier and existing.casefold() == identifier.casefold():
                 raise ProjectError(f"{field} {identifier} 与已有标识 {existing} 仅大小写不同")
 
-    def _write(self, root, state, artifacts=None):
+    def _write(self, root, state, artifacts=None, *, before_publish=None):
         layout = ProjectLayout(root, state["paths"])
         persistent = {key: value for key, value in state.items() if key != "unity_controls"}
         try:
@@ -1392,7 +1407,7 @@ class ProjectStore:
         resolved = map_state_paths(stored, layout.resolve)
         resolved["unity_controls"] = state.get("unity_controls", {})
         context = self._context(root, resolved, spec_sha256(stored))
-        self._publish_batch(layout, files)
+        self._publish_batch(layout, files, before_publish=before_publish)
         return context
 
     @staticmethod
@@ -1400,7 +1415,7 @@ class ProjectStore:
         return {"components": "components", "layouts": "layouts", "images": "sources/images", "programs": "programs"}
 
     @staticmethod
-    def _publish_batch(layout, files):
+    def _publish_batch(layout, files, *, before_publish=None):
         """先校验并备齐整批文件，发布失败后恢复已替换的文件。"""
         root = layout.root
         persistent = root / layout.data_root
@@ -1439,6 +1454,9 @@ class ProjectStore:
                         os.fsync(stream.fileno())
                     staged[destination] = (prepared, backup)
 
+                # 外部编辑器不使用项目锁。临时文件全部就绪后，核对本次交付允许替换的目标。
+                if before_publish is not None:
+                    before_publish()
                 published = []
                 directories = []
                 try:

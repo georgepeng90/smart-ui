@@ -162,8 +162,7 @@ def _flat_nodes(state, definition, recipes, *, control=False):
     def visit(nodes, parent=None, x=0, y=0):
         for node in nodes:
             if node["kind"] == "control" and node["parameters"]:
-                source = state["unity_controls"][node["control_id"]]
-                _require_clear(instance_issues(source, node))
+                _require_clear(instance_issues(state, recipes, node))
             item = {key: deepcopy(node[key]) for key in (
                 "id", "kind", "width", "height", "asset_id", "text", "text_style_id", "align", "wrap", "overflow",
                 "control_id", "parameters") if key in node}
@@ -421,7 +420,7 @@ class UnityBuildStore:
             kind = recipe["kind"]
             if kind == "variant":
                 _require_clear(override_issues(resolved[effective[key]["base_control_id"]], recipe["overrides"],
-                                               f"变体 {key}"))
+                                               f"变体 {key}", source["images"]))
             nodes = [] if kind == "variant" else _flat_nodes(source, item, recipes, control=True)
             target = {"id": key, "kind": kind, "path": output, "width": item["width"], "height": item["height"],
                       "base_control_id": effective[key]["base_control_id"], "nodes": nodes,

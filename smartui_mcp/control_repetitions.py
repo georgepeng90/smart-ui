@@ -291,3 +291,7 @@ class RepetitionIndex:
 
     def suggestions(self, root, state, layout_id):
         return self._current(root, state).suggestions(state, layout_id)
+
+    def batch_suggestions(self, root, state, layout_ids):
+        index = self._current(root, state)
+        return {key: index.suggestions(state, key) for key in layout_ids}

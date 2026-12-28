@@ -214,7 +214,7 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
 
 
 def image_geometry(record):
-    # 独立图像使用整图等比显示，正式导出使用显式几何。
+    # 未声明几何的独立图像按整图等比显示。
     return record.get("geometry", {"content_rect": {"x": 0, "y": 0, "width": record["width"],
                                                    "height": record["height"]}, "mode": "contain"})
 
@@ -342,7 +342,8 @@ def _layout_tree(nodes, placed, groups):
     return [place(node) for node in nodes]
 
 
-def resolve_definition(state, definition, *, include_layout_tree=False, preview=None, control_states=None):
+def resolve_definition(state, definition, *, include_layout_tree=False, preview=None, control_states=None,
+                       verified_images=None):
     """解析当前资产和文字样式，校验构建输入使用的真实文件。"""
     result = deepcopy(definition)
     expanded = expand_preview_controls(state, result["nodes"], control_states=control_states)
@@ -396,7 +397,8 @@ def resolve_definition(state, definition, *, include_layout_tree=False, preview=
         result["baseline_groups"] = baseline_groups
     if usages:
         result["component_usage"] = _resolve_component_usages(state, groups, usages)
-    verified = set()
+    # 只有同一份项目快照的批量预检才能共用文件校验结果，节点几何仍逐个检查。
+    verified = set() if verified_images is None else verified_images
     for node in result["nodes"]:
         if node["kind"] != "image":
             continue

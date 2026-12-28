@@ -1,6 +1,6 @@
 # SmartUI 项目工具与持久化资料
 
-SmartUI PhotoCraft v0.23.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
+SmartUI PhotoCraft v0.24.0 管理参考、风格规则、文字规范、Python 绘制程序、组件规格、图像资产、正式 PNG 导出及页面布局。PhotoCraft 执行组件制作，宿主图像工具生成或编辑独立图像。项目工具登记实际素材、来源和当前产物。
 
 ## 工具参数与调用顺序
 
@@ -9,6 +9,7 @@ SmartUI PhotoCraft v0.23.0 管理参考、风格规则、文字规范、Python �
 | 操作 | 工具 | 使用方式 |
 | --- | --- | --- |
 | 建立和读取项目 | `project_create`、`project_context` | 建立项目。制作页面时用 `view="ui"` 查规范和索引，默认 `full` 读取完整制作资料 |
+| [批量导入可编辑设计](#批量导入可编辑设计) | `project_import_design` | 在同一版本下预演和保存本地图像及一个或多个页面 |
 | [检查交付条件和复验回执](unity-tools.md#检查交付条件和复验回执) | `project_check_delivery` | 按目标查看试排、工程依赖与实际复验回执是否匹配 |
 | [选择控件与图素](#查询可复用的控件与图素) | `project_search_reusable`、`project_inspect_control`、`project_find_repetitions` | 按用途查已有资源，试排指定控件，从重复分组中寻找待提取的组合 |
 | 登记并查看参考 | `project_add_reference`、`project_inspect_reference` | 保存原图并按需预览、裁切及取样 |
@@ -219,6 +220,61 @@ Unity 构建生成的控件预制体、页面预制体和构建 Sprite 分别固
   普通列表继承此约定，特殊列表在交付记录中声明覆盖值及原因。
 
 静态页面无需滚动设置。浏览器的不同尺寸预览继续使用场景尺寸。滚动行为在 Unity 验收。
+
+## 批量导入可编辑设计
+
+`project_import_design` 把手工整理、工具导出或 Agent 制作的图像和布局放入同一个项目。只需把来源数据整理为已有的页面节点和图像登记字段。接口读取本地文件，不访问外部服务，不执行交稿里的程序，也不会根据整页截图猜测控件层级。缺少可编辑结构时，先将图稿作为参考，依据实际图素、文字和测量结果整理页面。
+
+先用 `project_context(view="ui")` 确认基础分辨率、已有控件和文字规范。设计中有新文字角色时，通过 `project_update_typography` 维护项目的字体和样式。已有图像、控件和文字角色直接按 ID 引用，不需要重新登记。页面使用 1× 逻辑像素，坐标原点在左上角。绝对定位分组的子节点使用相对内容区的坐标。
+
+每次调用传入 `project_root`、`expected_revision` 和非空的 `layouts`。以下示例省略前两项。把 `source_path` 换为本地 24×20 PNG 的绝对路径，提前登记文字角色 `action.label`。
+
+```json
+{
+  "images": {
+    "surface.action": {
+      "name": "主操作底图",
+      "source_path": "<本地 PNG 的绝对路径>",
+      "provenance": {"kind": "imported", "description": "来自操作区的正式交稿"},
+      "geometry": {
+        "mode": "nine_slice",
+        "content_rect": {"x": 0, "y": 0, "width": 24, "height": 20},
+        "borders": {"left": 8, "right": 8, "top": 6, "bottom": 6}
+      }
+    }
+  },
+  "layouts": {
+    "offers": {
+      "name": "商品列表",
+      "source": {"id": "shop/offers", "version": "3"},
+      "width": 360, "height": 640, "background": "#172540",
+      "nodes": [
+        {
+          "id": "buy", "kind": "group", "x": 60, "y": 512, "width": 240, "height": 64,
+          "layout": {"direction": "absolute"},
+          "children": [
+            {"id": "buy.art", "kind": "image", "asset_id": "surface.action",
+             "x": 0, "y": 0, "width": 240, "height": 64},
+            {"id": "buy.label", "kind": "text", "text": "购买", "text_style_id": "action.label",
+             "x": 16, "y": 12, "width": 208, "height": 40,
+             "align": "center", "wrap": false, "overflow": "error"}
+          ]
+        }
+      ],
+      "checks": {"allow_overlap": [["buy.art", "buy.label"]]},
+      "unity_adaptation": {
+        "buy.art": {"anchor_min": [0, 0], "anchor_max": [1, 1]},
+        "buy.label": {"anchor_min": [0, 0.5], "anchor_max": [1, 0.5]}
+      }
+    }
+  }
+}
+```
+
+1. **预检。** `layouts` 以项目页面 ID 为键。每项的必填字段是 `name`、`width`、`height`、`background` 和 `nodes`。可选字段是 `safe_area`、`checks`、`unity_adaptation` 和 `source`。`images` 以图像 ID 为键，格式与独立图像登记一致。页面和图像 ID 不能以点结尾或使用 Windows 保留设备名。预设 `operation="plan"` 检查本次输入，返回各项的 `create`、`replace` 或 `unchanged` 状态，不发布项目资料。
+2. **核对范围。** 修改已有内容须分别用 `replace_layout_ids` 和 `replace_image_ids` 点名。先比较受影响页面 `affected_layout_ids` 和已有预览需要重建的 `stale_layout_ids`，再对同一项目版本传 `operation="apply"`，把返回的 `plan_sha256` 填入 `expected_plan_sha256`。含本地图像的批次必须传此摘要。预演后原件、输入或影响范围变化时，重新预演并核对。共用图像改变尺寸或切片时，工具也会检查批次外引用它的页面。只有整批通过才会发布，图片的公开范围保持不变，Unity 不会自动启动。组件正式导出仍由 `project_export_assets` 管理。
+3. **保留本地编辑。** 可选的 `source` 只含本次真实来源的稳定 `id` 和 `version`，不填下载凭据或临时访问链接。工具记录导入时的页面名称和布局摘要。通过 `project_context(view="ui")` 查看 `source.modified_locally`。同一来源、版本和原稿内容重复导入时，已完成的控件提取和本地调整都会保留。新交稿与当前页面有差异时，先用 `project_get_layout` 对照，按需要更新共用控件或有差异的实例。显式替换是整页替换，工具不会自动合并两份结构。
+4. **继续制作。** 查看各页的 `reuse_suggestions`，用 `project_find_repetitions` 对照首批页面。确认用途相同后，可将示例中的 `buy` 提取为控件，指定 `{"caption":"buy.label.text"}`。后续页面按实际文案和尺寸试排该控件。用 `project_build_layout` 或 `project_rebuild_pages` 构建正式预览，再用 `project_check_delivery` 核对工程依赖。
 
 ## 查询可复用的控件与图素
 
@@ -503,7 +559,9 @@ HTML 可缩放，并可显示安全区、布局框、内容框、可见范围和
 
 ## 独立图像资产与静态组合预览
 
-用宿主图像工具制作或编辑独立图像，先看实际结果，再将需要使用的 PNG、JPEG 或 WebP 文件交给 `project_register_image`。传入项目最新 revision、`asset_id`、`name`、实际绝对路径 `source_path` 和 `provenance`。登记按原字节保存图像及尺寸、模式、透明度和 SHA-256。同一资产 ID 对应一份当前图像；`project_get_image` 按 ID 查看当前文件及来源。
+用宿主图像工具制作或编辑独立图像，先看实际结果，再将需要使用的 PNG、JPEG 或 WebP 文件交给 `project_register_image`。传入项目最新 revision、`asset_id`、`name`、实际绝对路径 `source_path` 和 `provenance`。登记按原字节保存图像及尺寸、模式、透明度和 SHA-256。同一资产 ID 对应一份当前图像。`project_get_image` 按 ID 查看当前文件及来源。
+
+可选的 `geometry` 与[正式切片几何](asset-geometry.md)使用相同的 `content_rect`、`mode` 和固定边约定。新图未声明时整图等比居中。覆盖时省略该字段会沿用原声明，并用新文件尺寸校验。恢复整图显示时明确传入覆盖完整图像的 `content_rect` 和 `mode="contain"`。只改几何也会使实际引用该图像的页面预览过期。
 
 `provenance.kind` 为 `generated` 或 `edited` 时填写非空 `tool` 和 `prompt`，为 `imported` 时填写非空 `description`。如实记录已取得的模型、种子或参考等信息。正式组件导出由导出工具登记来源。
 

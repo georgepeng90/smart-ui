@@ -7,7 +7,7 @@ description: 维护 Unity 控件目录与制作定义，通过 Unity CLI 构建�
 
 先按[控件库](../control-library/SKILL.md)检查现有控件、公开参数和使用位置。可试排、已登记文件、已在目标 Editor 回读和已在游戏中验证是不同结论。已有可编辑分组可以直接提取控件并复用，再补充工程要求的状态和绑定。
 
-先用 `project_check_delivery` 同时检查控件与页面。`ready_to_plan` 说明可以准备构建计划。若页面缺少已登记的预制体，先按 `dependency_control_ids` 处理控件。完成 `verify` 后把复验请求 ID 放入 `verify_request_ids`，检查哪些目标的 `matched_verify_request_ids` 仍匹配本次资料。此查询不启动 Editor。
+先用 `project_check_delivery` 同时检查控件与页面。`ready_to_plan` 说明可以准备构建计划。若页面缺少已登记的预制体，先按 `dependency_control_ids` 处理控件。遇到 `sprite_override_geometry` 时，查看 `differences` 并核对原图与替换图的尺寸和几何，在发起请求前改用匹配的图像。完成 `verify` 后把复验请求 ID 放入 `verify_request_ids`，检查哪些目标的 `matched_verify_request_ids` 仍匹配本次资料。此查询不启动 Editor。
 
 交付前执行[设计稿和 Unity 交付检查](../../docs/ui-delivery-checklists.md)。
 人工调整后先用只读请求核对差异。采纳的变化写入对应设计来源，重新构建预览后按清单更新同步基线。

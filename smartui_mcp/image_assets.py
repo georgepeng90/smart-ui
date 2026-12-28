@@ -10,8 +10,9 @@ from tempfile import TemporaryDirectory
 from PIL import Image
 
 from .comparisons import _check_output_size
-from .layout import ProjectLayout
+from .layout import ProjectLayout, require_storage_name
 from .references import _open_image, _sha256, _temporary_directory
+from .slicing import validate_geometry
 
 
 def _file_path(value: str, label: str) -> Path:
@@ -100,14 +101,15 @@ def _replace_directory(layout, staging, destination, commit=None):
         raise
 
 
-def register_image_file(project_root: str, paths: dict, asset_id: str, name: str,
-                        source_path: str, provenance: dict, *, commit=None) -> dict:
-    """校验并按原始字节保存 PNG、JPEG 或 WebP，替换同一资产的当前文件。"""
+def prepare_image_record(project_root: str, paths: dict, asset_id: str, name: str,
+                         source_path: str, provenance: dict, *, geometry=None) -> tuple[Path, dict]:
+    """只读核对来源图像和目标目录，返回源文件和使用最终路径的登记记录。"""
     root = _file_path(project_root, "project_root")
     if not root.is_dir():
         raise ValueError(f"project_root 必须是目录：{root}")
     if not isinstance(asset_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", asset_id):
         raise ValueError("asset_id 必须以英文字母或数字开头，且只能包含英文字母、数字、下划线、点和连字符")
+    require_storage_name(asset_id, "asset_id")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name 必须是非空字符串")
     _validate_provenance(provenance)
@@ -130,19 +132,31 @@ def register_image_file(project_root: str, paths: dict, asset_id: str, name: str
     extension = metadata.pop("extension")
     result = {"id": asset_id, "name": name, "path": str(destination / f"image.{extension}"),
               "sha256": digest, **metadata, "provenance": deepcopy(provenance)}
-    with TemporaryDirectory(dir=_temporary_directory(root)) as temporary:
+    if geometry is not None:
+        result["geometry"] = validate_geometry(geometry, metadata["width"], metadata["height"])
+    return source, result
+
+
+def register_image_file(project_root: str, paths: dict, asset_id: str, name: str,
+                        source_path: str, provenance: dict, *, geometry=None, commit=None) -> dict:
+    """校验并按原始字节保存 PNG、JPEG 或 WebP，替换同一资产的当前文件。"""
+    source, result = prepare_image_record(project_root, paths, asset_id, name, source_path, provenance,
+                                          geometry=geometry)
+    layout = ProjectLayout(Path(project_root), paths)
+    target = Path(result["path"])
+    with TemporaryDirectory(dir=_temporary_directory(layout.root)) as temporary:
         staging = Path(temporary) / "current"
         staging.mkdir()
-        prepared = staging / f"image.{extension}"
+        prepared = staging / target.name
         with source.open("rb") as original, prepared.open("xb") as output:
             shutil.copyfileobj(original, output)
         verify_image_record(result | {"path": str(prepared)})
-        return _replace_directory(layout, staging, destination,
+        return _replace_directory(layout, staging, target.parent,
                                   lambda: commit(result) if commit is not None else result)
 
 
 def verify_image_record(record: dict) -> None:
-    """核对实际文件摘要、解码尺寸、模式与透明情况，不修改文件。"""
+    """核对文件摘要、实际格式、像素信息、来源和已声明的几何。"""
     if not isinstance(record, dict):
         raise ValueError("图像资产记录必须是对象")
     try:
@@ -153,6 +167,8 @@ def verify_image_record(record: dict) -> None:
         if _sha256(path) != digest:
             raise ValueError("图像资产 SHA-256 与记录不一致")
         metadata = _metadata(path)
+        if path.suffix.lower() != f".{metadata['extension']}":
+            raise ValueError("图像资产的扩展名与实际格式不一致")
         for field in ("width", "height", "mode", "has_transparency"):
             expected = record.get(field)
             if type(expected) is not type(metadata[field]) or expected != metadata[field]:
@@ -163,5 +179,7 @@ def verify_image_record(record: dict) -> None:
             validate_export_record(record)
         else:
             _validate_provenance(provenance)
+            if "geometry" in record:
+                validate_geometry(record["geometry"], metadata["width"], metadata["height"])
     except (OSError, ValueError) as error:
         raise ValueError(f"图像资产校验失败：{record.get('path')}；{error}") from error

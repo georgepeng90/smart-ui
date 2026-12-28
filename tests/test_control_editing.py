@@ -60,10 +60,10 @@ def test_plan_does_not_publish_and_apply_reopens_with_one_consistent_batch(scree
     published = []
     publish = editor.projects._publish_batch
 
-    def record(layout, files):
+    def record(layout, files, **options):
         assert (layout.root / ".smartui/project.lock").is_file()
         published.append(set(files))
-        publish(layout, files)
+        publish(layout, files, **options)
 
     monkeypatch.setattr(editor.projects, "_publish_batch", record)
     options = {"name": "图像组", "description": "可替换图像"}

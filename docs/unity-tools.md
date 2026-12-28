@@ -133,6 +133,8 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 变体制作定义使用 `kind: "variant"` 和 `overrides`。每个覆盖指定 `node_id`、`property` 和 `value`，支持文字节点的 `text`、`text_style_id` 以及图像节点的 `asset_id`。生成型变体从目录的 `base_control_id` 继承尺寸、节点、槽位、参数及 Button 定义。其公开目录中的 `dependencies` 填空数组，嵌套依赖由基础控件继承。省略的覆盖继续继承，显式指定当前基础值仍保留固定该值的制作意图。制作定义的实例参数支持文字槽位的 `text` 和图像槽位的 `asset_id`。
 
+生成的控件通过实例参数或变体替换图像时，Unity 只会替换 Sprite 引用。原图和替换图的像素宽高、缩放方式、内容区域和切片边距须一致。未指定几何时按全图 `contain` 比较。`project_check_delivery` 的 `sprite_override_geometry` 会列出节点、两张图的 ID 和不同字段。准备构建请求时也会检查这些条件。外部预制体的原图引用由 Editor 核对。
+
 当前 `external` 预览要求目录的 `base_control_id` 为 `null`；它的预览节点不授权修改实际内部对象，因此不能作为生成型变体的基础控件。现有 Prefab Variant 可通过目录工具登记并用于静态交付清单；将它纳入正式页面的只读预览尚需扩展。Unity 导出时，节点 ID 不得使用任意大小写的 `root`，同一预制体内也不得有仅大小写不同的节点 ID。
 
 在页面节点中保存控件 ID、布局字段和显式参数。例如，以下页面实例引用设计尺寸为 320×64 的主按钮。

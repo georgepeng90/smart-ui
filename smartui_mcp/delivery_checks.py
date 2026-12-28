@@ -2,7 +2,7 @@
 
 from .control_library import _asset_issues
 from .layout import ProjectLayout
-from .page_layouts import iter_layout_nodes
+from .page_layouts import image_geometry, iter_layout_nodes
 from .unity import _closure
 from .unity_recipes import recipe_resource_ids
 
@@ -34,15 +34,36 @@ def layout_issues(nodes):
             yield _issue("max_lines", f"节点 {key} 的 max_lines 只支持不换行的单行文字且上限为 1", node_id=key)
 
 
-def override_issues(item, overrides, owner):
-    """嵌套实例和变体只覆盖属性，Editor 不会据此重新排列同级节点。"""
-    changes = [change for change in overrides if change["property"] in ("text", "text_style_id")]
-    if not changes:
+def _image_override_issues(images, node, replacement_id, owner):
+    # 与 Editor 的 RequireMatchingImageOverride 一致，实例和变体只覆盖 Sprite 引用。
+    original_id = node["asset_id"]
+    if original_id == replacement_id or original_id not in images or replacement_id not in images:
         return
-    texts = {node["id"]: node for node in iter_layout_nodes(item["nodes"]) if node["kind"] == "text"}
-    for change in changes:
+    original, replacement = images[original_id], images[replacement_id]
+    before = {"width": original["width"], "height": original["height"], **image_geometry(original)}
+    after = {"width": replacement["width"], "height": replacement["height"], **image_geometry(replacement)}
+    changed = [key for key in ("width", "height", "mode", "content_rect", "borders")
+               if before.get(key) != after.get(key)]
+    if changed:
+        yield _issue("sprite_override_geometry",
+                     f"{owner} 的节点 {node['id']} 使用 {replacement_id} 替换 {original_id} 时，"
+                     f"{'、'.join(changed)} 不一致，请使用原图尺寸、缩放方式、内容区域和切片边距均一致的图像",
+                     node_id=node["id"], asset_id=replacement_id, original_asset_id=original_id,
+                     differences=changed)
+
+
+def override_issues(item, overrides, owner, images):
+    """嵌套实例和变体只覆盖属性，Editor 不会据此重新排列同级节点。"""
+    if not overrides:
+        return
+    nodes = {node["id"]: node for node in iter_layout_nodes(item["nodes"])}
+    for change in overrides:
         key, field, value = change["node_id"], change["property"], change["value"]
-        node = texts[key]
+        node = nodes[key]
+        if field == "asset_id":
+            if images is not None:
+                yield from _image_override_issues(images, node, value, owner)
+            continue
         if node["width"] == "content" and node[field] != value:
             yield _issue("content_reflow", f"{owner} 覆盖了内容定宽节点 {key} 的 {field}，"
                          "Unity 静态预制体无法随文字重排，请为可变文案设置固定宽度或 fill", node_id=key)
@@ -50,14 +71,17 @@ def override_issues(item, overrides, owner):
             yield _issue("max_lines", f"{owner} 对单行文字 {key} 的覆盖不符合 max_lines 约束", node_id=key)
 
 
-def instance_issues(item, node):
+def instance_issues(source, recipes, node):
+    item = source["unity_controls"][node["control_id"]]
     changes = []
     for key, value in node["parameters"].items():
         parameter = item["parameters"][key]
         slot = item["slots"][parameter["slot_id"]]
         changes.append({"node_id": slot["node_id"], "property": parameter["property"], "value": value})
     owner = f"控件实例 {node['id']}（{node['control_id']}）"
-    for issue in override_issues(item, changes, owner):
+    # 外部预制体只有预览定义，原图以 Editor 读到的实际引用为准。
+    images = None if recipes[node["control_id"]]["kind"] == "external" else source["images"]
+    for issue in override_issues(item, changes, owner, images):
         yield {**issue, "instance_id": node["id"]}
 
 
@@ -129,7 +153,7 @@ def collect_issues(builder, root, source, registry, construction, control_ids, p
             selected.add(key)
             item = controls.get(key)
             if item and generated and node["parameters"].keys() <= item["parameters"].keys():
-                issues.extend(issue | owner for issue in instance_issues(item, node))
+                issues.extend(issue | owner for issue in instance_issues(source, construction["recipes"], node))
         available = (node for node in nodes if node["kind"] != "control"
                      or (node["control_id"] in controls
                          and node["parameters"].keys() <= controls[node["control_id"]]["parameters"].keys()))
@@ -155,7 +179,7 @@ def collect_issues(builder, root, source, registry, construction, control_ids, p
         if recipe["kind"] == "variant":
             original = controls[effective[key]["base_control_id"]]
             issues.extend(issue | {"control_id": key} for issue in
-                          override_issues(original, recipe["overrides"], f"变体 {key}"))
+                          override_issues(original, recipe["overrides"], f"变体 {key}", source["images"]))
 
     for key in sorted(assets - source["images"].keys()):
         issues.append(_issue("asset_missing", f"接入资产不存在：{key}", asset_id=key))

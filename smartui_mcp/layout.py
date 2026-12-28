@@ -4,6 +4,7 @@ from copy import deepcopy
 from functools import cached_property
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 
 
 _DIRECTORIES = {
@@ -20,6 +21,13 @@ UNITY_SPRITES = "Assets/SmartUI/Sprites"
 RUN_PATH_FIELDS = (
     "document", "preview", "style_snapshot_path", "plan_path",
 )
+
+
+def require_storage_name(identifier, field):
+    """项目会在不同系统间共享，目录名和文件名前缀必须在 Windows 上一一对应。"""
+    stem = identifier.partition(".")[0]
+    if identifier.endswith(".") or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", stem, re.IGNORECASE):
+        raise ValueError(f"{field} {identifier} 不能以点结尾或使用 Windows 保留设备名")
 
 
 class ProjectLayout:
