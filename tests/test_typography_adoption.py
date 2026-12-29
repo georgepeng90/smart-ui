@@ -29,7 +29,9 @@ def _write_json(path, value):
 
 
 def _files(root):
-    return {file.relative_to(root).as_posix(): file.read_bytes() for file in root.rglob("*") if file.is_file()}
+    # A legacy project acquires its persistent OS lock file on first access.
+    return {file.relative_to(root).as_posix(): file.read_bytes() for file in root.rglob("*")
+            if file.is_file() and file != root / ".smartui/project.lock"}
 
 
 def _old_build(root, page, asset, font):

@@ -547,17 +547,26 @@ namespace SmartUI.UGUI.Editor
 
         internal void RequireTextFits()
         {
-            foreach (var label in root.GetComponentsInChildren<TextMeshProUGUI>(true))
-                CheckLabel(label);
+            foreach (var path in resources.TextPaths(target))
+            {
+                var child = root.transform.Find(path);
+                if (child == null)
+                    throw new InvalidOperationException($"'{target.Path}' is missing declared text '{path}'.");
+                CheckLabel(RequireSingle<TextMeshProUGUI>(child.gameObject));
+            }
         }
 
-        static void CheckLabel(TextMeshProUGUI label)
+        internal static void CheckLabel(TextMeshProUGUI label)
         {
             if (label.font == null || label.fontSharedMaterial == null)
                 throw new InvalidOperationException($"'{label.name}' requires a TMP font and material.");
             if (string.IsNullOrEmpty(label.text))
                 return;
-            if (!label.font.HasCharacters(label.text.Replace("\n", ""), out uint[] missing, false, false))
+            if (!label.font.HasCharacters(
+                label.text.Replace("\n", "").Replace("\r", ""),
+                out uint[] missing,
+                true,
+                false))
                 throw new InvalidOperationException($"'{label.name}' TMP font does not have imported glyphs {string.Join(", ", missing.Select(glyph => $"U+{glyph:X4}"))}.");
             var size = label.rectTransform.rect.size;
             var width = label.textWrappingMode == TextWrappingModes.NoWrap ? Mathf.Infinity : size.x;

@@ -211,7 +211,11 @@ namespace SmartUI.UGUI.Editor
         {
             internal string Id, Path, OwnerPath, OwnerNodePath, SpritePath;
             internal ImageComponent.Type ImageType;
+            internal bool IsText;
         }
+
+        internal IEnumerable<string> TextPaths(Target target) =>
+            Nodes(target, null).Where(node => node.IsText).Select(node => node.Path);
 
         DeclaredNode[] Nodes(Target target, JObject baseline)
         {
@@ -261,7 +265,7 @@ namespace SmartUI.UGUI.Editor
             {
                 string path = (node.ParentId == null ? "" : paths[node.ParentId] + "/") + PrefabGraph.NodeName(node.Id);
                 paths.Add(node.Id, path);
-                var declared = new DeclaredNode { Id = node.Id, Path = path, OwnerPath = target.Path, OwnerNodePath = path };
+                var declared = new DeclaredNode { Id = node.Id, Path = path, OwnerPath = target.Path, OwnerNodePath = path, IsText = node.Kind == "text" };
                 if (node.Kind == "image")
                 {
                     declared.SpritePath = SpritePath(node.AssetId, node.Id + "/m_Sprite", false);
@@ -385,13 +389,22 @@ namespace SmartUI.UGUI.Editor
                 var existingImporter = AssetImporter.GetAtPath(path) as TextureImporter;
                 if (existingImporter != null && existingImporter.spritePixelsPerUnit != DesignPixelsPerUnit)
                     throw new InvalidOperationException($"'{path}' TextureImporter.spritePixelsPerUnit expected {DesignPixelsPerUnit} from the SmartUI design pixel scale for '{asset.Path}', actual {existingImporter.spritePixelsPerUnit}.");
-                // Report which import setting drifted before reporting the .meta digest conflict.
                 if (files.MetaSha256 != state.Files.MetaSha256)
-                    LoadSprite(asset);
-                // A shared PNG has already been verified against its registered export. Unity owns its .meta.
-                BuildFiles.RequireSnapshot(path, files, usesExport
-                    ? new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = state.Files.MetaSha256 }
-                    : state.Files);
+                {
+                    // A request still pins the entire .meta above. Between builds only compare owned fields.
+                    bool changed = state.ImportSettings == null
+                        ? SpriteSettingsDiffer(asset, existingImporter)
+                        : !JToken.DeepEquals(state.ImportSettings, ImportSettings(existingImporter));
+                    if (changed)
+                    {
+                        LoadSprite(asset);
+                        throw new InvalidOperationException($"'{path}' managed Sprite settings changed since the previous import.");
+                    }
+                }
+                BuildFiles.RequireSnapshot(
+                    path,
+                    files,
+                    new FileSnapshot { Sha256 = usesExport ? asset.Sha256 : state.Files.Sha256, MetaSha256 = files.MetaSha256 });
             }
             if (state != null || usesExport)
                 PrefabAssets.RequireClean(path, AssetImporter.GetAtPath(path));
@@ -422,20 +435,25 @@ namespace SmartUI.UGUI.Editor
                 bool usesExport = asset.Path == path;
                 bool needsCopy = !usesExport && PrefabAssets.FileHash(output) != asset.Sha256;
                 bool refreshExport = usesExport && (state == null || state.Files.Sha256 != asset.Sha256);
-                if (usesExport)
-                    BuildFiles.RequireSnapshot(path, BuildFiles.Snapshot(path), asset.Expected);
+                BuildFiles.RequireSnapshot(
+                    path,
+                    BuildFiles.Snapshot(path),
+                    asset.Expected);
                 if (!needsSettings && !needsCopy && !refreshExport)
                 {
                     LoadSprite(asset);
+                    if (state.ImportSettings == null || state.Files.MetaSha256 != asset.Expected.MetaSha256)
+                    {
+                        rollback.Capture(path, statePath);
+                        state.ImportSettings = ImportSettings(importer);
+                        state.Files = asset.Expected;
+                        BuildFiles.Complete(statePath, state);
+                    }
                     continue;
                 }
 
                 if (needsCopy || needsSettings)
                     BuildFiles.RequireWritable(path);
-                BuildFiles.RequireSnapshot(
-                    path,
-                    BuildFiles.Snapshot(path),
-                    asset.Expected);
                 rollback.Capture(path, statePath);
                 BuildFiles.MarkPending(statePath, path);
                 PrefabAssets.EnsureOutputDirectory(path);
@@ -478,12 +496,33 @@ namespace SmartUI.UGUI.Editor
                     throw new InvalidOperationException($"Generated Sprite '{path}' lost its GUID '{state.Guid}'.");
                 BuildFiles.Complete(statePath, new SpriteState
                 {
-                    ProjectId = request.ProjectId, Path = path, Guid = guid, Files = files
+                    ProjectId = request.ProjectId, Path = path, Guid = guid, Files = files,
+                    ImportSettings = ImportSettings((TextureImporter)AssetImporter.GetAtPath(path))
                 });
             }
         }
 
         static int MaxTextureSize(ImageAsset asset) => Mathf.NextPowerOfTwo(Mathf.Max(asset.Width, asset.Height, 32));
+
+        static JObject ImportSettings(TextureImporter importer)
+        {
+            var settings = new TextureImporterSettings();
+            importer.ReadTextureSettings(settings);
+            var border = importer.spriteBorder;
+            return new JObject
+            {
+                ["type"] = (int)importer.textureType,
+                ["mode"] = (int)importer.spriteImportMode,
+                ["border"] = new JArray(border.x, border.y, border.z, border.w),
+                ["ppu"] = importer.spritePixelsPerUnit,
+                ["mesh"] = (int)settings.spriteMeshType,
+                ["alpha"] = importer.alphaIsTransparency,
+                ["mipmaps"] = importer.mipmapEnabled,
+                ["npot"] = (int)importer.npotScale,
+                ["compression"] = (int)importer.textureCompression,
+                ["maximum"] = importer.maxTextureSize
+            };
+        }
 
         static bool SpriteSettingsDiffer(ImageAsset asset, TextureImporter importer)
         {
@@ -493,7 +532,9 @@ namespace SmartUI.UGUI.Editor
                 return true;
             var settings = new TextureImporterSettings();
             importer.ReadTextureSettings(settings);
-            return settings.spriteMeshType != SpriteMeshType.FullRect;
+            return settings.spriteMeshType != SpriteMeshType.FullRect || !importer.alphaIsTransparency ||
+                importer.mipmapEnabled || importer.npotScale != TextureImporterNPOTScale.None ||
+                importer.textureCompression != TextureImporterCompression.Uncompressed;
         }
 
         internal (TextStyle style, TMP_FontAsset font, Material material) Font(string id)

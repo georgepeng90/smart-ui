@@ -164,6 +164,7 @@ namespace SmartUI.UGUI.Editor
     internal sealed class SpriteState
     {
         public string ProjectId, Path, Guid;
+        public JObject ImportSettings;
         public FileSnapshot Files;
     }
 }

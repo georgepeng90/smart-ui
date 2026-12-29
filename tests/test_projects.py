@@ -186,12 +186,53 @@ def test_reference_ids_and_rule_evidence_must_exist(store, project):
     assert project["data"]["style"]["reference_ids"] == ["ref-1"]
 
 
-def test_lock_conflict_is_explicit_and_does_not_remove_other_lock(store, project):
-    lock = Path(project["project_root"]) / ".smartui/project.lock"
-    lock.write_text("other-process")
-    with pytest.raises(ProjectError, match="项目正在被其他操作使用"):
-        store.context(project["project_root"])
-    assert lock.read_text() == "other-process"
+def test_project_lock_queues_threads_and_accepts_stale_pid(store, project):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    root = Path(project["project_root"])
+    path = root / ".smartui/project.lock"
+    path.write_text("exited-process")
+    waiting = Event()
+
+    def read_after_writer():
+        waiting.set()
+        return store.context(str(root))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store._lock(root):
+            future = pool.submit(read_after_writer)
+            assert waiting.wait(5)
+            assert not future.done()
+            with pytest.raises(ProjectError, match="正在被其他操作使用"):
+                store.context(str(root))
+        assert future.result(timeout=5)["revision"] == project["revision"]
+    assert path.read_text() == "exited-process"
+
+
+def test_process_exit_releases_lock_without_removing_lock_file(store, project):
+    import subprocess
+    import sys
+    root = project["project_root"]
+    code = """from smartui_mcp.projects import ProjectStore
+from pathlib import Path
+import sys
+with ProjectStore._lock(Path(sys.argv[1])):
+    print("locked", flush=True)
+    sys.stdin.readline()
+    import os
+    os._exit(17)
+"""
+    with subprocess.Popen([sys.executable, "-c", code, root], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as child:
+        try:
+            assert child.stdout.readline().strip() == "locked"
+            with pytest.raises(ProjectError, match="正在被其他操作使用"):
+                store.context(root)
+        finally:
+            child.stdin.close()
+            assert child.wait(timeout=10) == 17
+    assert store.context(root)["revision"] == project["revision"]
 
 
 def test_nan_is_rejected_without_changing_project(store, project):

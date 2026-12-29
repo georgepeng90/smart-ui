@@ -11,6 +11,8 @@ from pathlib import Path
 import re
 import shutil
 from tempfile import mkdtemp
+from threading import Lock, local
+from weakref import WeakValueDictionary
 from uuid import uuid4
 
 from PIL import Image
@@ -20,6 +22,46 @@ from .layout import SCHEMA_MIGRATION_BACKUPS, UNITY_OUTPUT_ROOT, ProjectLayout, 
 
 class ProjectError(RuntimeError):
     """项目内容、版本或磁盘状态不符合约定。"""
+
+
+_project_queues = WeakValueDictionary()
+_queue_guard = Lock()
+_thread_state = local()
+
+
+@contextmanager
+def _project_lock(root):
+    """Queue callers in this process. The OS releases the cross-process lock on exit."""
+    path = root / ".smartui/project.lock"
+    held = _thread_state.__dict__.setdefault("held", set())
+    if path in held:
+        raise ProjectError(f"项目正在被其他操作使用，不能嵌套写入 {path}")
+    with _queue_guard:
+        queue = _project_queues.setdefault(path, Lock())
+    with queue:
+        try:
+            ProjectLayout(root)._check_managed_path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stream = path.open("a+b")
+        except (OSError, ValueError) as error:
+            raise ProjectError(f"无法打开项目锁 {path}，{error}") from error
+        with stream:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    # Leave any existing diagnostics readable. Only the OS lock determines ownership.
+                    stream.seek(4096)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise ProjectError(f"项目正在被其他操作使用，无法获取系统文件锁 {path}，{error}") from error
+            held.add(path)
+            try:
+                yield
+            finally:
+                held.remove(path)
 
 
 def _json(value):
@@ -1178,25 +1220,7 @@ class ProjectStore:
             raise ProjectError("project_root 必须是绝对路径")
         return Path(project_root).resolve()
 
-    @staticmethod
-    @contextmanager
-    def _lock(root):
-        path = root / ".smartui/project.lock"
-        try:
-            ProjectLayout(root)._check_managed_path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            stream = path.open("x", encoding="utf-8")
-        except FileExistsError as error:
-            raise ProjectError(f"项目正在被其他操作使用；如进程已退出，请检查并移除锁文件：{path}") from error
-        except (OSError, ValueError) as error:
-            raise ProjectError(f"无法获取项目锁：{path}；{error}") from error
-        try:
-            with stream:
-                stream.write(str(os.getpid()))
-                stream.flush()
-                yield
-        finally:
-            path.unlink()
+    _lock = staticmethod(_project_lock)
 
     def _read(self, root):
         from .unity import UnityStore

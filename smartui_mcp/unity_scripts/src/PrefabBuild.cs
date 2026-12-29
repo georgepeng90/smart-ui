@@ -517,6 +517,7 @@ namespace SmartUI.UGUI.Editor
                 UpdateControl(target, state.Guid, state.Identities);
             bool inheritedResize = target.Kind == "variant" &&
                 (target.Width != state.Declaration.Width || target.Height != state.Declaration.Height);
+            int previousFieldCount = state.Managed.Count;
             var old = Inspect(target, state.Guid, result, false, state.Managed,
                 state.DirectSha256 == target.DirectSha256 && !inheritedResize, state.Declaration, inheritedResize);
             ManagedProperties.RequireEqual(old.identities, state.Identities, target.Path + " identity");
@@ -546,7 +547,7 @@ namespace SmartUI.UGUI.Editor
                 BuildFiles.RequireWritable(target.Path);
                 return (state, "update");
             }
-            return (state, state.DependencySha256 != target.DependencySha256 ||
+            return (state, previousFieldCount != state.Managed.Count || state.DependencySha256 != target.DependencySha256 ||
                 state.Files.Sha256 != files.Sha256 || state.Files.MetaSha256 != files.MetaSha256 ? "verify" : "keep");
         }
 
@@ -684,6 +685,21 @@ namespace SmartUI.UGUI.Editor
                     CheckInheritedSizeBeforeResize(target, previous, loaded);
                 var properties = graph.Properties(verifyDesired, baseline);
                 var managed = properties.Snapshot();
+                if (baseline != null && previous != null)
+                {
+                    foreach (var node in target.Nodes.Where(node => node.Kind == "control"))
+                    {
+                        var prior = previous.Nodes.Single(old => old.Id == node.Id);
+                        foreach (var parameter in request.Controls[node.ControlId].Parameters)
+                        {
+                            string key = node.Id + "/parameter/" + parameter.Key;
+                            if (!parameter.Value.Required && !node.Parameters.ContainsKey(parameter.Key) &&
+                                !prior.Parameters.ContainsKey(parameter.Key) && baseline.Property(key) == null &&
+                                managed[key]?.Type == JTokenType.Null)
+                                baseline.Add(key, JValue.CreateNull());
+                        }
+                    }
+                }
                 if (baseline != null && !JToken.DeepEquals(baseline, managed))
                 {
                     JObject desired = null;

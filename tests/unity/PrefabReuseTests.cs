@@ -38,6 +38,9 @@ namespace SmartUI.UGUI.Editor.Tests
                 tests.KeepsBackupsIfRestoringAnImportStateFails,
                 tests.ReportsIndependentConflictsWithoutWriting,
                 tests.ChecksTextBeforeImport,
+                tests.AllowsPlatformOverridesAndKeepsRequestSnapshot,
+                tests.ChecksOnlyDeclaredLabelsAndUsesFallbackGlyphs,
+                tests.AcceptsOnlyUnassignedNewOptionalParameters,
                 tests.RestoresReplacedSpriteAndExistingPrefab,
                 tests.RestoresImportedSpritesAndCreatedPrefabAfterLateFailure,
                 tests.RejectsReadOnlySpriteMetaBeforeAnImporterSettingsUpdate,
@@ -484,6 +487,139 @@ namespace SmartUI.UGUI.Editor.Tests
             var result = Run("apply", true, true, false);
             Assert.That(result.Targets[2].Error, Does.Contain("first/rect"));
             Assert.That(BuildFiles.Snapshot(TargetPath("base")).Sha256, Is.EqualTo(initial.Targets[0].Sha256));
+        }
+
+        void AllowsPlatformOverridesAndKeepsRequestSnapshot()
+        {
+            Run(
+                "apply",
+                false,
+                true);
+            string path = SpritePath("normal");
+            var importer = (TextureImporter)AssetImporter.GetAtPath(path);
+            foreach (string platform in new[] { "Android", "iPhone" })
+            {
+                var settings = importer.GetPlatformTextureSettings(platform);
+                settings.overridden = true;
+                settings.format = TextureImporterFormat.RGBA32;
+                importer.SetPlatformTextureSettings(settings);
+            }
+            importer.SaveAndReimport();
+            var original = BuildFiles.Snapshot(path);
+            Run(
+                "apply",
+                false,
+                true);
+            BuildFiles.RequireSnapshot(
+                path,
+                BuildFiles.Snapshot(path),
+                original);
+            string state = BuildFiles.StatePath(
+                dataRoot,
+                "sprites",
+                id + ".normal");
+            Assert.That(BuildFiles.Read<SpriteState>(state).Files.MetaSha256, Is.EqualTo(original.MetaSha256));
+            var failed = Run(
+                "plan",
+                false,
+                true,
+                success: false,
+                configure: request => request.Assets[id + ".normal"].Expected.MetaSha256 = new string('b', 64));
+            Assert.That(failed.Error, Does.Contain("recorded snapshot"));
+        }
+
+        void ChecksOnlyDeclaredLabelsAndUsesFallbackGlyphs()
+        {
+            var original = TMPro.TMP_Settings.defaultFontAsset;
+            var primary = Object.Instantiate(original);
+            var scene = EditorSceneManager.NewPreviewScene();
+            try
+            {
+                primary.characterTable.RemoveAll(character => character.unicode == 'A');
+                primary.ReadFontAssetDefinition();
+                primary.fallbackFontAssetTable = new List<TMPro.TMP_FontAsset>();
+                var go = PrefabAssets.NewRect("Text", scene);
+                var label = go.AddComponent<TMPro.TextMeshProUGUI>();
+                label.font = primary;
+                label.fontSize = 16;
+                label.rectTransform.sizeDelta = new Vector2(100, 100);
+                label.text = "A";
+                Assert.That(primary.HasCharacter('A'), Is.False);
+                primary.fallbackFontAssetTable.Add(original);
+                PrefabGraph.CheckLabel(label);
+                label.text = "\u0378";
+                Assert.Throws<InvalidOperationException>(() => PrefabGraph.CheckLabel(label));
+            }
+            finally
+            {
+                EditorSceneManager.ClosePreviewScene(scene);
+                // TMP destroys the material and atlases on disposal. Both belong to the original font.
+                primary.material = null;
+                primary.atlasTextures = Array.Empty<Texture2D>();
+                Object.DestroyImmediate(primary);
+            }
+            Run(
+                "apply",
+                false,
+                true);
+            var path = TargetPath("page");
+            var page = PrefabUtility.LoadPrefabContents(path);
+            try
+            {
+                var extra = PrefabAssets.NewRect("BusinessText", page.scene);
+                extra.transform.SetParent(page.transform, false);
+                extra.AddComponent<TMPro.TextMeshProUGUI>().text = "\u0378";
+                PrefabUtility.SaveAsPrefabAsset(page, path);
+            }
+            finally
+            {
+                PrefabUtility.UnloadPrefabContents(page);
+            }
+            Run(
+                "verify",
+                false,
+                true);
+        }
+
+        void AcceptsOnlyUnassignedNewOptionalParameters()
+        {
+            void NoValues(BuildRequest request)
+            {
+                foreach (var node in request.Targets[2].Nodes)
+                    node.Parameters.Clear();
+            }
+            Run(
+                "apply",
+                false,
+                true,
+                configure: request =>
+                {
+                    NoValues(request);
+                    foreach (var control in request.Controls.Values)
+                        control.Parameters.Clear();
+                });
+            var before = BuildFiles.Snapshot(TargetPath("page"));
+            var invalid = Run(
+                "plan",
+                false,
+                true,
+                success: false);
+            Assert.That(invalid.Targets[2].Status, Is.EqualTo("conflict"));
+            var updated = Run(
+                "apply",
+                false,
+                true,
+                configure: NoValues);
+            Assert.That(updated.Targets[2].Status, Is.EqualTo("verified"));
+            BuildFiles.RequireSnapshot(
+                TargetPath("page"),
+                BuildFiles.Snapshot(TargetPath("page")),
+                before);
+            var state = BuildFiles.StatePath(
+                dataRoot,
+                "page",
+                id + ".page");
+            Assert.That(BuildFiles.Read<TargetState>(state).Managed["first/parameter/art"].Type, Is.EqualTo(JTokenType.Null));
         }
 
         void ChecksTextBeforeImport()
@@ -1119,8 +1255,12 @@ namespace SmartUI.UGUI.Editor.Tests
             File.AppendAllText(metaPath, "\n");
             try
             {
-                var changedMeta = Run("plan", false, false, success: false, directExport: WriteExport("changed"));
-                Assert.That(changedMeta.Error, Does.Contain("recorded snapshot"));
+                // The current source and importer settings are unchanged. Whitespace alone is not an owned field.
+                Run(
+                    "plan",
+                    false,
+                    false,
+                    directExport: WriteExport("changed"));
             }
             finally
             {
