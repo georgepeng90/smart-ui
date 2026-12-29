@@ -365,6 +365,19 @@ def test_new_slice_borders_must_fit_smaller_instances_on_pages_outside_the_batch
     assert result["affected_layout_ids"] == ["main", "small"]
 
 
+def test_import_keeps_tint_in_the_editable_layout_and_rejects_invalid_values(draft):
+    store, root, revision, image = draft
+    source = {"id": "draft/toolbar", "version": "3"}
+    for tint in ({"color": "#ffaa11", "opacity": 2}, {"color": "red", "opacity": 1}, {}):
+        with pytest.raises(ProjectError, match="tint"):
+            import_design(store, root, revision, {"main": _page(image_node(tint=tint))}, {"button": image})
+    layout = _page(image_node(tint={"color": "#89bce4", "opacity": 0.8}), source=source)
+    _import_images(store, root, revision, {"main": layout}, {"button": image})
+    saved = store.get_layout(root, "main")["layout"]
+    assert source.items() <= saved["source"].items()
+    assert saved["definition"]["nodes"][0]["tint"] == {"color": "#89BCE4", "opacity": 0.8}
+
+
 def test_source_cannot_be_erased_or_replaced_implicitly(draft):
     store, root, revision, image = draft
     origin = {"id": "draft/menu", "version": "1"}

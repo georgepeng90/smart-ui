@@ -7,6 +7,7 @@ from .page_dependencies import asset_source_issues
 from .page_layouts import (image_geometry, iter_layout_nodes, iter_page_preview_nodes,
                            resolve_definition, validate_definition)
 from .projects import ProjectError
+from .slicing import image_patches
 from .unity import _asset_ids
 from .unity_recipes import recipe_resource_ids
 
@@ -143,7 +144,19 @@ def _asset_issues(source, asset_ids, *, image_checks=None, sources=None):
     return issues
 
 
-def search_library(source, entries, recipes, query, image_scope, size):
+def _image_fit(image, geometry, size):
+    """用正式排版的切片规则检查目标内容框，不推断控件用途或可用状态。"""
+    if not size:
+        return None
+    try:
+        patches = image_patches(geometry, (image["width"], image["height"]), (size["width"], size["height"]))
+    except ValueError as error:
+        return {"fits": False, "target": size, "reason": str(error)}
+    return {"fits": True, "target": size, "image_size": patches["image_size"],
+            "content_offset": patches["content_offset"]}
+
+
+def search_library(source, entries, recipes, query, image_scope, size, external_sprites):
     controls = {key: _describe(source, key, entry, recipes.get(key), size, {}) for key, entry in entries.items()}
     public = source.get("public_image_ids", ())
     public_ids = set(public)
@@ -153,10 +166,13 @@ def search_library(source, entries, recipes, query, image_scope, size):
         image = source["images"][key]
         provenance = image["provenance"]
         purpose = image.get("purpose") or provenance.get("description", "")
-        if query not in f"{key} {image['name']} {purpose}".casefold():
+        if query != image["sha256"] and query not in f"{key} {image['name']} {purpose}".casefold():
             continue
+        geometry = image_geometry(image)
         images[key] = {"name": image["name"], "purpose": purpose, "preview_path": image["path"],
-                       "width": image["width"], "height": image["height"], "geometry": image_geometry(image),
+                       "width": image["width"], "height": image["height"], "geometry": geometry,
+                       "sha256": image["sha256"], "geometry_fit": _image_fit(image, geometry, size),
+                       "external_sprite": external_sprites.get(key),
                        "provenance": provenance, "is_public": key in public_ids, "component_id": _source_component(image),
                        "uses": [], "source_issue": None, "file_issue": None}
     if images:

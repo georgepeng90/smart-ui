@@ -4,7 +4,7 @@
 锚点、枢轴及滚动视口和内容内缩。通用构建将锚点和枢轴写入受管 RectTransform，以父节点参考尺寸换算
 位置和尺寸差值，并在复验时读回。滚动视口和内容内缩由项目根据其 ScrollRect 结构配置并验收。
 
-SmartUI PhotoCraft v0.28.0 已提供控件目录、制作定义、正式页面控件预览、Unity CLI 调度和通用 uGUI 构建脚本。基础预制体、变体及页面嵌套的工具链实现已具备，固定边角和基础尺寸已有通用 Editor 样片验证。运行时布局、完整字体效果和业务适配仍属后续范围。当前接口见 [Unity 接入工具](unity-tools.md)，具体边界见[预制体复用方案](unity-prefab-reuse-plan.md)。本文承接[总体规划](toolchain-roadmap.md)中的资源交付、Unity uGUI 和工程端持续维护。
+SmartUI PhotoCraft v0.29.0 已提供控件目录、制作定义、正式页面控件预览、Unity CLI 调度和通用 uGUI 构建脚本。基础预制体、变体及页面嵌套的工具链实现已具备，固定边角和基础尺寸已有通用 Editor 样片验证。运行时布局、完整字体效果和业务适配仍属后续范围。当前接口见 [Unity 接入工具](unity-tools.md)，具体边界见[预制体复用方案](unity-prefab-reuse-plan.md)。本文承接[总体规划](toolchain-roadmap.md)中的资源交付、Unity uGUI 和工程端持续维护。
 
 接入目标是把 SmartUI 的页面设计变成可以接入项目框架、响应运行时内容变化、保留业务引用并持续更新的 uGUI 预制体。建议采用“设计数据导出、Unity 导入器、项目适配器”三部分：设计数据表达布局和资源语义，导入器管理资源与对象更新，项目适配器接入具体控件、字体、本地化、加载和业务绑定。
 
@@ -59,7 +59,7 @@ flowchart TD
 | 项目适配器 | 对接宿主层、控件工厂、字体材质、本地化、资源加载、业务字段与动画 | 业务工程中的 C# 适配代码及配置 |
 | Skill | 指导读取控件目录与工程约定、选择已有控件、维护新增控件、嵌套组版及定位反馈 | 工具仓库的通用接入 Skill |
 
-固定 C# 构建脚本随工具分发，由目标 Editor 在内存中编译。项目持久资料保存在根目录 `smart-ui/`。Unity 交付图元 PNG 使用调用者指定的 `Assets` 子目录。生成的控件预制体、页面预制体和构建 Sprite 分别固定输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`。正式导出位于 `Assets/SmartUI/Sprites/<asset_id>.png` 时，构建直接使用该 PNG。项目适配器和具体页面数据由业务工程维护。
+固定 C# 构建脚本随工具分发，由目标 Editor 在内存中编译。项目持久资料保存在根目录 `smart-ui/`。Unity 交付图元 PNG 使用调用者指定的 `Assets` 子目录。生成的控件预制体、页面预制体和构建 Sprite 按 `output_root` 保存，默认分别输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`。正式导出位于 `<output_root>/Sprites/<asset_id>.png` 时，构建直接使用该 PNG。已存在的兼容 Sprite 也可按路径和 GUID 只读引用。项目适配器和具体页面数据由业务工程维护。
 
 普通页面预制体接入项目已经存在的 Canvas、层管理、EventSystem 和加载入口。只有项目配置明确要求时才创建这些宿主设施。首期目标是 uGUI；UI Toolkit、世界空间 UI、任意既有预制体反向还原设计及双向自动合并另行确定范围。
 
@@ -143,7 +143,7 @@ Unity 的实例覆盖优先于源预制体，同一属性被覆盖后不会跟�
 
 现有页面读取接口返回的 `revision` 是读取时的项目 revision，不能当成历史构建的来源版本。Unity 导出须另存本次读取的来源 revision 和实际依赖摘要；无关项目资料变化可以触发并发复核，但不应迫使所有预制体重写。相关当前行为见 [projects.py](../smartui_mcp/projects.py)、[exports.py](../smartui_mcp/exports.py) 和 [page_dependencies.py](../smartui_mcp/page_dependencies.py)。
 
-当前交付清单保存在业务项目的 `smart-ui/unity/handoffs/`。生成的控件、页面和构建 Sprite 固定输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`；已有预制体登记其原路径。构建请求、回执、对象映射及成功导入的受管属性基线随工程保存。临时截图和诊断放在 `.smartui/` 或工程规定的本机目录。清空缓存后仍应能判断受管范围和继续更新。
+当前交付清单保存在业务项目的 `smart-ui/unity/handoffs/`。生成的控件、页面和构建 Sprite 按 `output_root` 保存，默认输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`；已有预制体登记其原路径。构建请求、回执、对象映射及成功导入的受管属性基线随工程保存。临时截图和诊断放在 `.smartui/` 或工程规定的本机目录。清空缓存后仍应能判断受管范围和继续更新。
 
 控件的构建输入覆盖其自身资产、样式和实现；页面的直接输入覆盖实例选择、排列和显式参数。基础预制体内容变化属于页面的传递依赖变化，不应仅因合并摘要改变就计划重写所有页面。依赖关系仍须完整保存，用来确定哪些版式需要复验。
 

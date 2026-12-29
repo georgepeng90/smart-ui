@@ -11,6 +11,8 @@ from pathlib import Path
 from fontTools import subset
 from fontTools.ttLib import TTLibError
 
+from .typography import effect_insets
+
 
 _SCRIPT = r"""
 const data = JSON.parse(document.getElementById('page-data').textContent);
@@ -28,18 +30,6 @@ zoom.addEventListener('change', () => setZoom(Number(zoom.value)));
 function effectColor({color, opacity}) {
   const rgb = Number.parseInt(color.slice(1), 16);
   return `rgb(${rgb >> 16} ${(rgb >> 8) & 255} ${rgb & 255} / ${opacity})`;
-}
-function effectInsets(stroke, shadow) {
-  const halfStroke = stroke ? stroke.width / 2 : 0;
-  if (!shadow) return {left: halfStroke, top: halfStroke, right: halfStroke, bottom: halfStroke};
-  // CSS 投影沿字形轮廓生成；按设计像素为模糊与栅格化预留空间。
-  const spread = shadow.blur > 0 ? Math.ceil(2 * shadow.blur) + 1 : 0;
-  return {
-    left: Math.max(halfStroke, spread - shadow.offset_x),
-    top: Math.max(halfStroke, spread - shadow.offset_y),
-    right: Math.max(halfStroke, spread + shadow.offset_x),
-    bottom: Math.max(halfStroke, spread + shadow.offset_y)
-  };
 }
 function startOfLine(range, text, top, from) {
   let low = from + 1, high = text.length;
@@ -161,13 +151,22 @@ function fitText(entry, origin, context) {
   const {node, layout} = entry;
   let fontSize = node.font_size;
   let lineHeight = node.line_height;
-  let result = measureTextNode(entry, origin, context, fontSize, lineHeight);
+  function measure() {
+    layout.style.top = `${entry.insets.top}px`;
+    const result = measureTextNode(entry, origin, context, fontSize, lineHeight);
+    if (!node.vertical_align || node.vertical_align === 'top') return result;
+    const free = node.height - entry.insets.top - entry.insets.bottom - result.line_count * lineHeight;
+    if (free <= 0) return result;
+    layout.style.top = `${entry.insets.top + free * (node.vertical_align === 'middle' ? 0.5 : 1)}px`;
+    return measureTextNode(entry, origin, context, fontSize, lineHeight);
+  }
+  let result = measure();
   while (result.overflow && node.overflow === 'shrink' && fontSize > node.min_font_size) {
     fontSize -= 1;
     lineHeight = node.line_height * fontSize / node.font_size;
     layout.style.fontSize = `${fontSize}px`;
     layout.style.lineHeight = `${lineHeight}px`;
-    result = measureTextNode(entry, origin, context, fontSize, lineHeight);
+    result = measure();
   }
   if (result.overflow && node.overflow !== 'clip') {
     const lines = result.line_overflow ? `，max_lines=${node.max_lines}，实际 ${result.line_count} 行` : '';
@@ -382,6 +381,35 @@ window.smartuiReady = (async () => {
     fonts.push({family: font.family, sha256: font.sha256, status: face.status});
   }
   const elements = new Map();
+  const paintedImages = new Map();
+  async function imageFor(node) {
+    const key = node.sha256 + (node.tint?.color ?? '#FFFFFF');
+    if (paintedImages.has(key)) return paintedImages.get(key);
+    const source = new Image();
+    source.src = data.images[node.sha256];
+    try { await source.decode(); }
+    catch (error) { throw new Error(`图像节点 ${node.id} 解码失败：${error.message}`); }
+    if (!node.tint || node.tint.color === '#FFFFFF') {
+      paintedImages.set(key, source);
+      return source;
+    }
+    // 在原图上按通道相乘，保留透明边缘。切片和普通图片使用相同的采样源。
+    const canvas = document.createElement('canvas');
+    canvas.width = source.naturalWidth;
+    canvas.height = source.naturalHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(source, 0, 0);
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+    const rgb = [1, 3, 5].map(i => parseInt(node.tint.color.slice(i, i + 2), 16) / 255);
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      pixels.data[i] *= rgb[0];
+      pixels.data[i + 1] *= rgb[1];
+      pixels.data[i + 2] *= rgb[2];
+    }
+    context.putImageData(pixels, 0, 0);
+    paintedImages.set(key, canvas);
+    return canvas;
+  }
   for (const node of data.nodes) {
     const element = document.createElement('div');
     element.dataset.nodeId = node.id;
@@ -401,11 +429,9 @@ window.smartuiReady = (async () => {
       element.style.height = `${plan.image_size[1]}px`;
       element.style.left = `${node.x + plan.content_offset[0]}px`;
       element.style.top = `${node.y + plan.content_offset[1]}px`;
-      const image = new Image();
-      image.src = data.images[node.sha256];
-      try { await image.decode(); }
-      catch (error) { throw new Error(`图像节点 ${node.id} 解码失败：${error.message}`); }
+      const image = await imageFor(node);
       const context = canvas.getContext('2d');
+      context.globalAlpha = node.tint?.opacity ?? 1;
       // 容器裁切不足一个像素的空白；不缩放整个 Canvas，保留固定角原始像素。
       for (const patch of plan.patches) {
         // 独立裁片限制插值采样范围，避免缩放时混入相邻固定边的颜色。
@@ -418,7 +444,7 @@ window.smartuiReady = (async () => {
     } else {
       const stroke = node.stroke?.opacity > 0 && node.stroke.width > 0 ? node.stroke : null;
       const shadow = node.shadow?.opacity > 0 ? node.shadow : null;
-      insets = effectInsets(stroke, shadow);
+      insets = node.effect_insets;
       const contentLeft = node.content_insets?.left ?? 0;
       const contentRight = node.content_insets?.right ?? 0;
       layout = document.createElement('div');
@@ -597,7 +623,7 @@ def measure_text_widths(nodes, *, preview=None):
         if path not in fonts:
             fonts[path] = {"family": f"SmartUIMeasure_{len(fonts)}",
                            "url": _resource(path, node["font_sha256"], f"文字节点 {node['id']} 的字体", "font/otf")}
-        items.append({**node, "font_family": fonts[path]["family"]})
+        items.append({**node, "font_family": fonts[path]["family"], "effect_insets": effect_insets(node)})
     with _tab(preview, "Chromium 测量文字内容宽度") as (tab, _):
         return tab.evaluate(r"""async ({fonts, nodes}) => {
               for (const font of fonts) {
@@ -618,11 +644,7 @@ def measure_text_widths(nodes, *, preview=None):
                 context.font = `${node.font_size}px ${node.font_family}`;
                 context.letterSpacing = `${node.letter_spacing}px`;
                 const metrics = context.measureText(node.text);
-                const stroke = node.stroke?.opacity > 0 ? node.stroke.width / 2 : 0;
-                const shadow = node.shadow?.opacity > 0 ? node.shadow : null;
-                const spread = shadow && shadow.blur > 0 ? Math.ceil(2 * shadow.blur) + 1 : 0;
-                const left = Math.max(stroke, shadow ? spread - shadow.offset_x : 0);
-                const right = Math.max(stroke, shadow ? spread + shadow.offset_x : 0);
+                const {left, right} = node.effect_insets;
                 const advance = span.getBoundingClientRect().width;
                 // 字形实际绘制范围可能越过字距；给左右两端单独保留空间。
                 const inkLeft = Math.ceil(Math.max(0, metrics.actualBoundingBoxLeft));
@@ -663,6 +685,7 @@ def _html(page):
                 url = _font_subset(node, "".join(font_text[key]))
                 fonts[key] = {"family": f"SmartUIFont_{Path(key).stem}", "sha256": digest, "url": url}
             item["font_family"] = fonts[key]["family"]
+            item["effect_insets"] = effect_insets(node)
         else:
             raise ValueError(f"浏览器预览不支持节点类型：{node['kind']}")
         # 独立 HTML 只携带实际内容，不保留本机资源路径。

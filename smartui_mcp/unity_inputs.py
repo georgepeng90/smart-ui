@@ -90,8 +90,10 @@ class BuildInputs:
                     require_clear(instance_issues(state, recipes, node))
                 item = {field: deepcopy(node[field]) for field in (
                     "id", "kind", "width", "height", "asset_id", "text", "text_style_id", "align", "wrap", "overflow",
-                    "control_id", "parameters") if field in node}
+                    "control_id", "parameters", "tint") if field in node}
                 item.update(parent_id=parent, x=node["x"] - x, y=node["y"] - y)
+                if node["kind"] == "text":
+                    item["vertical_align"] = node.get("vertical_align", "top")
                 for field in ("anchor_min", "anchor_max", "pivot"):
                     if field in adaptation.get(node["id"], {}):
                         item[field] = adaptation[node["id"]][field]
@@ -158,7 +160,7 @@ class BuildInputs:
             self._hashes[path] = _sha(file.read_bytes()) if file.is_file() else None
         return self._hashes[path]
 
-    def font_meta(self, path):
+    def asset_meta(self, path):
         if path not in self._metadata:
             data = self.snapshot.layout.resolve(path).read_bytes()
             self._metadata[path] = data.decode("utf-8")

@@ -26,7 +26,7 @@ namespace SmartUI.UGUI.Editor
         internal ImageAsset Image(string id) => request.Assets.TryGetValue(id, out var asset) ? asset
             : throw new InvalidOperationException($"No image mapping for '{id}'.");
 
-        internal static string ImagePath(ImageAsset asset) => asset.OutputPath ?? asset.Path;
+        internal static string ImagePath(ImageAsset asset) => asset.ExternalPath ?? asset.OutputPath ?? asset.Path;
 
         internal static string Mode(ImageAsset asset) => (string)asset.Geometry?["mode"] ?? "contain";
 
@@ -98,7 +98,7 @@ namespace SmartUI.UGUI.Editor
             if (sprite.border != Borders(asset))
                 throw new InvalidOperationException($"'{path}' Sprite.border (left,bottom,right,top) expected {Borders(asset)} from '{asset.Path}' geometry.borders, actual {sprite.border}.");
             // The 100 PPU contract applies to generated Sprites and mapped sliced artwork.
-            if ((asset.OutputPath != null || Sliced(asset)) && sprite.pixelsPerUnit != DesignPixelsPerUnit)
+            if ((asset.OutputPath != null || asset.ExternalPath != null || Sliced(asset)) && sprite.pixelsPerUnit != DesignPixelsPerUnit)
                 throw new InvalidOperationException($"'{path}' Sprite.pixelsPerUnit expected {DesignPixelsPerUnit} from the SmartUI design pixel scale for '{asset.Path}', actual {sprite.pixelsPerUnit}.");
             PrefabAssets.RequireClean(path, sprites[0]);
             return sprites[0];
@@ -310,8 +310,8 @@ namespace SmartUI.UGUI.Editor
                                 if (!PrefabUtility.IsAnyPrefabInstanceRoot(parent.gameObject))
                                     continue;
                                 string path = PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(parent.gameObject);
-                                if (path.StartsWith("Assets/SmartUI/Controls/", StringComparison.Ordinal) ||
-                                    path.StartsWith("Assets/SmartUI/Pages/", StringComparison.Ordinal))
+                                if (path.StartsWith(request.OutputRoot + "/Controls/", StringComparison.Ordinal) ||
+                                    path.StartsWith(request.OutputRoot + "/Pages/", StringComparison.Ordinal))
                                     sourcePath = path;
                             }
                             CheckHostAndImages(rect.gameObject, target, result, baseline, sourcePath);
@@ -347,6 +347,21 @@ namespace SmartUI.UGUI.Editor
                 PrefabAssets.RequireAssetPath(path);
                 if (asset.OutputPath == null)
                 {
+                    if (asset.ExternalPath != null)
+                    {
+                        BuildFiles.RequireSnapshot(
+                            path,
+                            BuildFiles.Snapshot(path),
+                            new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = asset.ExternalMetaSha256 });
+                        var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+                        if (AssetDatabase.AssetPathToGUID(path) != asset.ExternalGuid || importer == null ||
+                            importer.textureType != TextureImporterType.Sprite || importer.spriteImportMode != SpriteImportMode.Single)
+                            throw new InvalidOperationException($"Read-only Sprite '{path}' requires its registered GUID and Single import mode.");
+                        var settings = new TextureImporterSettings();
+                        importer.ReadTextureSettings(settings);
+                        if (settings.spriteMeshType != SpriteMeshType.FullRect)
+                            throw new InvalidOperationException($"Read-only Sprite '{path}' requires Full Rect geometry.");
+                    }
                     LoadSprite(asset);
                     continue;
                 }
@@ -354,7 +369,10 @@ namespace SmartUI.UGUI.Editor
                 if (!path.EndsWith(".png", StringComparison.Ordinal) ||
                     (!usesExport && string.Equals(path, asset.Path, StringComparison.OrdinalIgnoreCase)))
                     throw new InvalidOperationException($"'{path}' is not a valid Sprite output path for '{asset.Path}'.");
-                BuildFiles.RequireOutputPath("Sprites", path);
+                BuildFiles.RequireOutputPath(
+                    request.OutputRoot,
+                    "Sprites",
+                    path);
 
                 var files = BuildFiles.Snapshot(path);
                 BuildFiles.RequireSnapshot(path, files, asset.Expected);
@@ -489,6 +507,24 @@ namespace SmartUI.UGUI.Editor
                 float.IsInfinity(style.LineHeight) || float.IsInfinity(style.LetterSpacing) || float.IsNaN(style.LetterSpacing) ||
                 style.Fill == null)
                 throw new InvalidOperationException($"TMP font and material for '{id}' must share a valid font atlas.");
+            if (style.Effects != null)
+            {
+                foreach (var effect in style.Effects)
+                {
+                    bool active = effect switch
+                    {
+                        "stroke" => material.HasProperty("_OutlineWidth") && material.GetFloat("_OutlineWidth") > 0 &&
+                                    (!material.shader.keywordSpace.FindKeyword("OUTLINE_ON").isValid ||
+                                     material.IsKeywordEnabled("OUTLINE_ON")) &&
+                                    material.HasProperty("_OutlineColor") && material.GetColor("_OutlineColor").a > 0,
+                        "shadow" => material.IsKeywordEnabled("UNDERLAY_ON") &&
+                                    material.HasProperty("_UnderlayColor") && material.GetColor("_UnderlayColor").a > 0,
+                        _ => false
+                    };
+                    if (!active)
+                        throw new InvalidOperationException($"TMP material '{style.MaterialPath}' does not provide '{effect}' for '{id}'.");
+                }
+            }
             var mapping = (style, font, material);
             fonts.Add(id, mapping);
             return mapping;

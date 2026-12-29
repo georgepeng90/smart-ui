@@ -125,7 +125,7 @@ def test_resized_page_passes_public_limits_and_preserves_the_design_rect(builder
     cli.callback = lambda _, path: write_result(path, prepared_result(path, ["created"]))
     assert builder.execute(root, base["request_id"])["status"] == "completed"
     request = prepare(builder, root, [], ["screen"], "plan")["request"]
-    assert request["schema_version"] == 3
+    assert request["schema_version"] == 4
     assert request["controls"]["panel"]["layout"] == public["layout"]
     assert base["request"]["targets"][0]["nodes"][0]["width"] == 18
     assert request["targets"][0]["nodes"][0]["width"] == 56
@@ -236,7 +236,7 @@ def prepared_result(request_path, statuses, *, overall="success", write_files=Tr
                         meta_sha256=_sha(output.with_suffix(".prefab.meta").read_bytes()),
                         slot_bindings={key: 700 for key in target["slots"]}, source_guids=[])
         targets.append(item)
-    return {"schema_version": 3, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
+    return {"schema_version": 4, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
             "status": overall, "targets": targets, "error": "模拟失败" if overall == "failed" else None}
 
 
@@ -312,7 +312,31 @@ def test_build_copies_source_from_a_nested_sprite_directory(project):
     assert asset["output_path"] == "Assets/SmartUI/Sprites/button.png"
 
 
-@pytest.mark.parametrize("payload", [[], {"schema_version": 3.0}, {"schema_version": 2}])
+def test_custom_directory_reuses_one_export_and_reserves_configured_external_paths(project):
+    store, context = project
+    root = context["project_root"]
+    builder = UnityBuildStore(UnityStore(store))
+    path = "Assets/Theme/Sprites/button.png"
+    config = {"fonts": {}, "output_root": "Assets/Theme"}
+    external = {"path": path, "guid": "a" * 32}
+    builder.configure(root, None, config | {"external_sprites": {"other": external}})
+    with pytest.raises(ProjectError, match="只读 Sprite"):
+        store.export_assets(root, context["revision"], "sample", [export_item() | {"output_path": path}])
+    assert not (Path(root) / path).exists()
+    builder.configure(root, builder.context(root)["revision"], config)
+    store.export_assets(root, context["revision"], "sample", [export_item() | {"output_path": path}])
+    define_image(builder, root, "button")
+    request = prepare(builder, root, ["button"], operation="plan")["request"]
+    assert request["assets"]["button"]["path"] == request["assets"]["button"]["output_path"] == path
+    builder.configure(root, builder.context(root)["revision"], config | {"external_sprites": {"other": external}})
+    with pytest.raises(ProjectError, match="同一路径"):
+        prepare(builder, root, ["button"], operation="plan")
+    with pytest.raises(ProjectError, match="同一路径"):
+        builder.configure(root, builder.context(root)["revision"], config | {"external_sprites": {
+            "other": external, "button": external | {"path": path.replace("Theme", "THEME")}}})
+
+
+@pytest.mark.parametrize("payload", [[], {"schema_version": 4.0}, {"schema_version": 3}])
 def test_operation_rejects_invalid_request_shape_and_schema(builder_project, payload):
     root, _, builder, _ = builder_project
     define_image(builder, root, "button")
@@ -1062,7 +1086,7 @@ def test_page_result_validates_each_nested_instance_scope(builder_project, probl
         elif problem == "wrong_source":
             instances["cancel"]["background"]["file_id"] = 702
         write_result(request_path, {
-            "schema_version": 3, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
+            "schema_version": 4, "request_id": request["request_id"], "request_sha256": _sha(request_bytes),
             "status": "success", "targets": [{
                 "kind": "page", "id": target["id"], "path": target["path"], "status": "created",
                 "guid": page_guid, "sha256": _sha(output.read_bytes()),
@@ -1122,6 +1146,87 @@ def test_variant_checks_text_and_style_overrides_independently(measured_caption,
                           definition(base_control_id="action"), builder.unity.context(root)["revision"])
     with pytest.raises(ProjectError, match="变体 long.*label.*text.*重排"):
         prepare(builder, root, ["action", "long"], operation="plan")
+
+
+@pytest.mark.parametrize("path", ["Assets", "../Assets/UI", "Assets/../other", "Assets//Other", "Assets/C:/art",
+                                  "Assets/Art.", "Assets/Art ", "Packages/New", "Assets\\Other"])
+def test_invalid_output_root_cannot_replace_build_configuration(exported_project, path):
+    store, context = exported_project
+    builder = UnityBuildStore(UnityStore(store))
+    with pytest.raises((ValueError, ProjectError), match="output_root"):
+        builder.configure(context["project_root"], None, {"fonts": {}, "output_root": path})
+    assert builder.context(context["project_root"])["revision"] is None
+
+
+def test_custom_root_and_read_only_sprite_share_one_file_and_recheck_identity(exported_project):
+    store, context = exported_project
+    root = context["project_root"]
+    builder = UnityBuildStore(UnityStore(store))
+    sprite = "Assets/UI/Art/button.png"
+    meta = Path(root) / (sprite + ".meta")
+    meta.write_text("guid: " + "a" * 32, encoding="utf-8")
+    cfg = {"fonts": {}, "output_root": "Assets/Theme", "external_sprites": {
+        "button": {"path": sprite, "guid": "a" * 32}}}
+    builder.configure(root, None, cfg)
+    define_image(builder, root, "button")
+    save(store, context, [image_node(tint={"color": "#AABBCC", "opacity": 0.6})])
+    control_request = prepare(builder, root, ["button"], [], "plan")["request"]
+    prepared = prepare(builder, root, [], ["screen"], "plan")
+    request = prepared["request"]
+    assert request["output_root"] == "Assets/Theme"
+    assert control_request["targets"][0]["path"] == "Assets/Theme/Controls/button.prefab"
+    assert request["targets"][0]["path"] == "Assets/Theme/Pages/screen.prefab"
+    assert request["targets"][-1]["nodes"][0]["tint"] == {"color": "#AABBCC", "opacity": 0.6}
+    file = request["assets"]["button"]
+    assert file["external_path"] == sprite and file["output_path"] is None
+    assert file["external_guid"] == "a" * 32 and file["external_meta_sha256"] == _sha(meta.read_bytes())
+    meta.write_text("guid: " + "b" * 32, encoding="utf-8")
+    with pytest.raises(ProjectError, match="GUID"):
+        builder.execute(root, prepared["request_id"])
+    other = Path(root) / "Assets/Other.png"
+    other.write_bytes(b"changed")
+    cfg["external_sprites"]["button"]["path"] = "Assets/Other.png"
+    builder.configure(root, builder.context(root)["revision"], cfg)
+    with pytest.raises(ProjectError, match="原图"):
+        prepare(builder, root, ["button"])
+    assert not (Path(root) / "Assets/Theme").exists()
+
+
+@pytest.mark.parametrize("effect,settings", [("stroke", {"width": 2}),
+                                             ("shadow", {"offset_x": 0, "offset_y": 1, "blur": 1})])
+def test_text_effects_require_confirmation_for_current_style_and_material(
+        exported_project, typography_spec, label, effect, settings):
+    store, context = exported_project
+    root = context["project_root"]
+    typography_spec["styles"]["button-label"][effect] = dict(settings, color="#102030", opacity=1)
+    context = store.update_typography(root, context["revision"], typography_spec)
+    save(store, context, [label | {"text": "A", "wrap": False}])
+    mapping = {"font_asset_path": "Assets/Fonts/font.asset", "font_asset_guid": "f" * 32,
+               "material_path": "Assets/Fonts/text.mat", "material_guid": "a" * 32}
+    for key in ("material", "font_asset"):
+        path = Path(root) / mapping[key + "_path"]
+        path.write_bytes(b"sample")
+        Path(str(path) + ".meta").write_text("guid: " + mapping[key + "_guid"], encoding="utf-8")
+    config = {"fonts": {"button-label": mapping}}
+    builder = UnityBuildStore(UnityStore(store))
+    builder.configure(root, None, config)
+    def confirm():
+        issues = check_delivery(builder, root, [], ["screen"])["pages"]["screen"]["unity_issues"]
+        issue = next(i for i in issues if i["code"] == "font_effects")
+        assert issue["effects"] == [effect]
+        mapping["effects_sha256"] = issue["expected_effects_sha256"]
+        builder.configure(root, builder.context(root)["revision"], config)
+    confirm()
+    request = prepare(builder, root, [], ["screen"], "plan")["request"]
+    assert request["fonts"]["button-label"]["effects"] == [effect]
+    (Path(root) / mapping["material_path"]).write_bytes(b"modified")
+    with pytest.raises(ProjectError, match="材质"):
+        prepare(builder, root, [], ["screen"], "plan")
+    confirm()
+    typography_spec["size_scale"]["standard"] += 1
+    store.update_typography(root, store.context(root)["revision"], typography_spec)
+    with pytest.raises(ProjectError, match="材质"):
+        prepare(builder, root, [], ["screen"], "plan")
 
 
 def test_font_asset_bytes_affect_control_direct_signature_without_rewriting_page(typography_project, label):

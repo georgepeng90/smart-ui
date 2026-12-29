@@ -11,6 +11,7 @@ namespace SmartUI.UGUI.Editor
     {
         public int SchemaVersion;
         public string RequestId, Operation, ProjectId, DataRoot, ProjectFile, ResultPath;
+        public string OutputRoot = BuildFiles.DefaultOutputRoot;
         public bool AdoptMatching;
         public Target[] Targets;
         public Dictionary<string, ImageAsset> Assets;
@@ -32,7 +33,9 @@ namespace SmartUI.UGUI.Editor
     internal sealed class Node
     {
         public string Id, ParentId, Kind, AssetId, Text, TextStyleId, Align, Overflow, ControlId;
+        public string VerticalAlign = "top";
         public bool? Wrap;
+        public Paint Tint;
         public float X, Y, Width, Height;
         public float[] AnchorMin, AnchorMax, Pivot;
         public Dictionary<string, JToken> Parameters;
@@ -99,6 +102,7 @@ namespace SmartUI.UGUI.Editor
     internal sealed class ImageAsset
     {
         public string Path, OutputPath, Sha256;
+        public string ExternalPath, ExternalGuid, ExternalMetaSha256;
         public int Width, Height;
         public JObject Geometry;
         public FileSnapshot Expected;
@@ -110,6 +114,8 @@ namespace SmartUI.UGUI.Editor
         public string FontAssetSha256, FontAssetMetaSha256, MaterialSha256, MaterialMetaSha256;
         public float FontSize, LineHeight, LetterSpacing;
         public Paint Fill;
+        public string[] Effects;
+        public Dictionary<string, float> EffectInsets;
     }
 
     internal sealed class Paint

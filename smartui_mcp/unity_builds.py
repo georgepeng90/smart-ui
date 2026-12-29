@@ -8,8 +8,9 @@ import re
 from uuid import uuid4
 
 from .delivery_checks import binding_issues, font_issues, override_issues, pending_issues, sprite_issues
-from .layout import ProjectLayout, UNITY_SPRITES
+from .layout import ProjectLayout, UNITY_OUTPUT_ROOT
 from .projects import ProjectError, _identifier, _json, _sha, spec_sha256
+from .typography import effect_insets, visible_effects
 from .unity import UnityStore, _closure, _contract, _fields
 from .unity_cli import UnityCliClient, UnityCliError
 from .unity_inputs import BuildInputs, require_clear
@@ -19,7 +20,7 @@ from .unity_recipes import recipe_layout, recipe_resource_ids
 
 CONSTRUCTION = "unity/construction.json"
 OPERATIONS = "unity/operations"
-BUILD_SCHEMA_VERSION = 3
+BUILD_SCHEMA_VERSION = 4
 _RESULT_TARGET_STATES = {
     "plan": {"create", "update", "verify", "keep", "conflict"},
     "apply": {"created", "updated", "verified", "unchanged", "failed"},
@@ -51,12 +52,36 @@ def _path(value, label, *, suffix=None):
 
 
 def _config(value):
-    _fields(value, {"fonts"}, "Unity 构建配置")
+    if not isinstance(value, dict) or "fonts" not in value or value.keys() - {"fonts", "output_root", "external_sprites"}:
+        raise ProjectError("Unity 构建配置必须包含 fonts，可指定 output_root 和 external_sprites")
+    if "output_root" in value:
+        root = _path(value["output_root"], "Unity output_root")
+        if any(part.strip() != part or part.endswith(".") or re.search(r'[<>:"|?*\x00-\x1f]', part)
+               for part in root.split("/")):
+            raise ProjectError("Unity output_root 包含非法目录名")
+    sprites = value.get("external_sprites", {})
+    if not isinstance(sprites, dict):
+        raise ProjectError("Unity external_sprites 必须按图素 ID 提供已有 Sprite")
+    paths = {}
+    for key, sprite in sprites.items():
+        _identifier(key, "Unity 外部图素")
+        _fields(sprite, {"path", "guid"}, f"Unity 外部图素 {key}")
+        path = _path(sprite["path"], f"Unity 外部图素 {key}.path", suffix=".png").casefold()
+        if path in paths:
+            raise ProjectError(f"Unity 外部图素 {key} 与 {paths[path]} 指向同一路径，请复用同一图素 ID")
+        paths[path] = key
+        if not isinstance(sprite["guid"], str) or not re.fullmatch(r"[0-9a-f]{32}", sprite["guid"]):
+            raise ProjectError(f"Unity 外部图素 {key}.guid 必须是 32 位小写 GUID")
     if not isinstance(value["fonts"], dict):
         raise ProjectError("Unity fonts 必须是按文字角色 ID 组织的对象")
     for key, font in value["fonts"].items():
         _identifier(key, "Unity 字体角色")
-        _fields(font, {"font_asset_path", "font_asset_guid", "material_path", "material_guid"}, f"Unity 字体 {key}")
+        fields = {"font_asset_path", "font_asset_guid", "material_path", "material_guid"}
+        if isinstance(font, dict) and "effects_sha256" in font:
+            fields.add("effects_sha256")
+            if not isinstance(font["effects_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", font["effects_sha256"]):
+                raise ProjectError(f"Unity 字体 {key}.effects_sha256 必须是 64 位小写 SHA-256")
+        _fields(font, fields, f"Unity 字体 {key}")
         for prefix in ("font_asset", "material"):
             _path(font[prefix + "_path"], f"Unity 字体 {key}.{prefix}_path")
             if not isinstance(font[prefix + "_guid"], str) or not re.fullmatch(r"[0-9a-f]{32}", font[prefix + "_guid"]):
@@ -157,7 +182,7 @@ def _control_plan(inputs, key):
     item, recipe = resolved[key], snapshot.construction["recipes"][key]
     kind = recipe["kind"]
     prefab = snapshot.registry["controls"][key]["prefab"]
-    output = f"Assets/SmartUI/Controls/{key}.prefab"
+    output = f"{snapshot.construction['config'].get('output_root', UNITY_OUTPUT_ROOT)}/Controls/{key}.prefab"
     if prefab:
         if kind != "external" and prefab["file"]["path"] != output:
             raise ProjectError(f"控件 {key} 已登记其他路径，请使用 external 定义引用已有预制体")
@@ -199,7 +224,8 @@ def _control_plan(inputs, key):
 def _direct_sha256(target, resource_ids, assets, fonts, controls):
     # 资源的生成前摘要不是设计输入，不能让首次创建后的第二次请求误判为修改。
     asset_ids, style_ids = resource_ids
-    images = {key: {field: assets[key][field] for field in ("output_path", "width", "height", "geometry")}
+    images = {key: {field: assets[key][field] for field in (
+                  "output_path", "width", "height", "geometry", "external_path", "external_guid") if field in assets[key]}
               for key in asset_ids}
     nested = {node["control_id"] for node in target["nodes"] if node["kind"] == "control"}
     if target["kind"] == "variant":
@@ -437,11 +463,29 @@ class UnityBuildStore:
         components = {component for key in ordered for component in effective[key]["source_component_ids"]}
         resources = inputs.sources(self.unity, extra_assets, extra_styles, components)
         assets, fonts, font_inputs = resources["assets"], {}, {}
+        output_root = config.get("output_root", UNITY_OUTPUT_ROOT)
+        sprite_directory = f"{output_root}/Sprites"
+        external = config.get("external_sprites", {})
+        paths = {item["path"].casefold(): key for key, item in external.items()}
         for key, asset in assets.items():
             require_clear(sprite_issues(key, asset))
             asset.setdefault("geometry", None)
-            asset["output_path"] = f"{UNITY_SPRITES}/{key}.png"
-            if asset["path"].rpartition("/")[0].casefold() == UNITY_SPRITES.casefold():
+            mapping = external.get(key)
+            path = mapping["path"] if mapping else f"{sprite_directory}/{key}.png"
+            if path.casefold() in paths and paths[path.casefold()] != key:
+                raise ProjectError(f"Unity 图素 {key} 与 {paths[path.casefold()]} 指向同一路径，请复用同一图素 ID")
+            paths[path.casefold()] = key
+            if mapping:
+                if inputs.file_hash(path) != asset["sha256"]:
+                    raise ProjectError(f"外部 Sprite {key} 与登记原图的内容不一致：{path}")
+                if not inputs.file_hash(path + ".meta") or not re.search(
+                        r"(?m)^guid: " + mapping["guid"] + r"\s*$", inputs.asset_meta(path + ".meta")):
+                    raise ProjectError(f"外部 Sprite {key} 的 GUID 不符：{path}")
+                asset.update(output_path=None, external_path=path, external_guid=mapping["guid"],
+                             external_meta_sha256=inputs.file_hash(path + ".meta"))
+                continue
+            asset["output_path"] = path
+            if asset["path"].rpartition("/")[0].casefold() == sprite_directory.casefold():
                 record = source["images"][key]
                 if (asset["path"] != asset["output_path"] or record.get("output_path") != asset["path"]
                         or record["provenance"]["kind"] != "component_export"):
@@ -449,9 +493,11 @@ class UnityBuildStore:
             asset["expected"] = {"sha256": inputs.file_hash(asset["output_path"]),
                                  "meta_sha256": inputs.file_hash(asset["output_path"] + ".meta")}
         for key, style in resources["text_styles"].items():
-            require_clear(font_issues(config, key, style))
+            require_clear(font_issues(inputs, config, key, style))
             fonts[key] = deepcopy(config["fonts"][key]) | {
                 field: deepcopy(style[field]) for field in ("font_size", "line_height", "letter_spacing", "fill")}
+            if fonts[key].pop("effects_sha256", None):
+                fonts[key].update(effects=visible_effects(style), effect_insets=effect_insets(style))
             font_inputs[key] = {"source_sha256": style["font_sha256"]}
             for prefix in ("font_asset", "material"):
                 path = fonts[key][prefix + "_path"]
@@ -460,7 +506,7 @@ class UnityBuildStore:
                     raise ProjectError(f"Unity 文字角色 {key} 的资源不存在：{path}")
                 font_inputs[key][prefix] = digest
                 try:
-                    text = inputs.font_meta(path + ".meta")
+                    text = inputs.asset_meta(path + ".meta")
                 except (OSError, UnicodeError) as error:
                     raise ProjectError(f"Unity 文字角色 {key} 无法读取资源 .meta：{path}") from error
                 if not re.search(r"(?m)^guid: " + fonts[key][prefix + "_guid"] + r"\s*$", text):
@@ -479,7 +525,7 @@ class UnityBuildStore:
                 _check_dependency(inputs, key, plan)
         for key, nodes in page_nodes.items():
             definition = source["layouts"][key]["definition"]
-            page = {"id": key, "kind": "page", "path": f"Assets/SmartUI/Pages/{key}.prefab",
+            page = {"id": key, "kind": "page", "path": f"{output_root}/Pages/{key}.prefab",
                     "width": definition["width"], "height": definition["height"], "base_control_id": None,
                     "background": definition["background"], "nodes": nodes, "overrides": [], "slots": {}, "button": None}
             page["direct_sha256"] = _direct_sha256(page, page_resources[key], assets, fonts, controls)
@@ -512,7 +558,7 @@ class UnityBuildStore:
                 "components": {component_id: resources["component_inputs"][component_id] for component_id in source_components}})
             target["expected"] = inputs.expected_files(kind, key, target["path"])
         return {"schema_version": BUILD_SCHEMA_VERSION, "request_id": request_id, "operation": operation,
-                "project_id": source["project_id"],
+                "project_id": source["project_id"], "output_root": output_root,
                 "data_root": layout.data_root, "project_file": layout.relative(layout.project_file),
                 "result_path": layout.persistent_relative(f"{OPERATIONS}/{request_id}/result.json"), "targets": targets,
                 "assets": assets, "fonts": fonts, "controls": controls}
@@ -580,7 +626,20 @@ class UnityBuildStore:
         control_ids = [target["id"] for target in request["targets"] if target["kind"] != "page"]
         if (snapshot.source_revision, snapshot.registry_revision, snapshot.construction_revision) == (
                 record["source_revision"], record["registry_revision"], record["construction_revision"]):
-            # 直接修改工程里的依赖 Prefab 不会改变 SmartUI 资料版本。
+            # 修改工程里的外部依赖不会改变 SmartUI 资料版本。
+            inputs = BuildInputs(snapshot)
+            for key, asset in request["assets"].items():
+                path = asset.get("external_path")
+                if path and (inputs.file_hash(path) != asset["sha256"]
+                             or inputs.file_hash(path + ".meta") != asset["external_meta_sha256"]):
+                    raise ProjectError(f"外部 Sprite {key} 的原图、GUID 或导入设置已变化：{path}")
+            for key, font in request["fonts"].items():
+                if font.get("effects"):
+                    for prefix in ("font_asset", "material"):
+                        path = font[prefix + "_path"]
+                        if (inputs.file_hash(path) != font[prefix + "_sha256"]
+                                or inputs.file_hash(path + ".meta") != font[prefix + "_meta_sha256"]):
+                            raise ProjectError(f"文字角色 {key} 的字体或材质已经变化，请重新核对效果：{path}")
             if executed:
                 for key in request["controls"].keys() - set(control_ids):
                     verify_prefab(root, snapshot.registry["controls"][key]["prefab"]["file"])

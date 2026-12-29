@@ -14,7 +14,7 @@ from PIL import Image, __version__ as PILLOW_VERSION
 
 from .comparisons import RUN_FIELDS, _check_output_size, _open_verified_image
 from .image_assets import _file_path, verify_image_record
-from .layout import ProjectLayout, UNITY_SPRITES
+from .layout import ProjectLayout, UNITY_OUTPUT_ROOT
 from .page_dependencies import drawing_inputs_changed
 from .production_design import check_artwork_size, check_export_region, current_design, export_design
 from .projects import spec_sha256
@@ -232,7 +232,7 @@ def _check_existing(path, expected, label):
         raise ValueError(f"{label}缺失或 SHA-256 与记录不一致：{path}")
 
 
-def prepare_exports(project_root, paths, state, component_id, exports):
+def prepare_exports(project_root, paths, state, component_id, exports, *, sprite_directory=f"{UNITY_OUTPUT_ROOT}/Sprites"):
     """校验输入并准备整批 PNG，不改动项目记录和正式文件。"""
     root = _file_path(project_root, "project_root")
     layout = ProjectLayout(root, paths)
@@ -280,9 +280,9 @@ def prepare_exports(project_root, paths, state, component_id, exports):
             for key in ("name", "state", "purpose"):
                 _text(item[key], f"exports[{index}].{key}")
             target, relative = _production_path(layout, item["output_path"])
-            if layout.is_unity and relative.rpartition("/")[0].casefold() == UNITY_SPRITES.casefold():
-                if relative != f"{UNITY_SPRITES}/{asset_id}.png":
-                    raise ValueError(f"Unity 共用 Sprite 的输出路径必须为 {UNITY_SPRITES}/{asset_id}.png")
+            if layout.is_unity and relative.rpartition("/")[0].casefold() == sprite_directory.casefold():
+                if relative != f"{sprite_directory}/{asset_id}.png":
+                    raise ValueError(f"Unity 共用 Sprite 的输出路径必须为 {sprite_directory}/{asset_id}.png")
             if asset_id in identifiers or target in outputs:
                 raise ValueError(f"同一批次不能重复 asset_id 或 output_path：{asset_id}/{relative}")
             identifiers.add(asset_id)

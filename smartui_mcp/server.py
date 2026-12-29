@@ -253,7 +253,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     async def project_search_reusable(project_root: str, query: StrictStr = "",
                                       image_scope: Literal["public", "project"] = "public",
                                       width: StrictInt | None = None, height: StrictInt | None = None) -> Any:
-        """做页面前查控件、公开参数和图素。可同时传目标宽高。用 image_scope=project 查项目内全部已登记图素。"""
+        """按用途、名称或完整图像 SHA-256 查复用候选。传目标内容宽高检查切片几何和控件尺寸。image_scope=project 包含项目内图素。"""
         return await asyncio.to_thread(unity.search_reusable, project_root, query,
                                        image_scope=image_scope, width=width, height=height)
 
@@ -596,7 +596,7 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     @server.tool()
     async def project_configure_unity_build(project_root: str, expected_revision: StrictStr | None,
                                             config: dict[str, Any]) -> Any:
-        """配置 TMP 字体和材质映射，使用构建资料 revision，首次为 null。"""
+        """配置 fonts，可指定 output_root 和只读 external_sprites。使用构建资料 revision，首次为 null。"""
         return await asyncio.to_thread(unity_builds.configure, project_root, expected_revision, config)
 
     @server.tool()

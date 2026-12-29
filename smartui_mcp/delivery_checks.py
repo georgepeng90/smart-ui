@@ -1,6 +1,8 @@
 """正式构建与只读检查共用的静态交付条件。"""
 
 from .page_layouts import image_geometry, iter_layout_nodes
+from .projects import spec_sha256
+from .typography import style_digest, visible_effects
 from .unity import _closure
 from .unity_recipes import recipe_resource_ids
 
@@ -92,13 +94,28 @@ def binding_issues(effective, instances, page_id, bindings):
                              page_id=page_id, instance_id=instance, slot_id=slot)
 
 
-def font_issues(config, key, style):
-    if config is None or key not in config["fonts"]:
+def font_issues(inputs, config, key, style):
+    mapping = config["fonts"].get(key) if config else None
+    if not mapping:
         yield _issue("font_mapping", f"Unity 字体映射缺少文字角色 {key}", text_style_id=key)
-    effects = [name for name in ("stroke", "shadow") if style[name] is not None]
+    effects = visible_effects(style)
     if effects:
-        yield _issue("font_effects", f"Unity 文字角色 {key} 的描边和投影尚不支持，不能忽略效果",
-                     text_style_id=key, effects=effects)
+        signature = None
+        if mapping:
+            material = inputs.file_hash(mapping["material_path"])
+            font = inputs.file_hash(mapping["font_asset_path"])
+            if font and material:
+                signature = spec_sha256({
+                    "style": style_digest(inputs.snapshot.source["typography"], key),
+                    "font": font, "font_guid": mapping["font_asset_guid"],
+                    "material": material, "material_guid": mapping["material_guid"],
+                })
+        if not signature or mapping.get("effects_sha256") != signature:
+            yield _issue("font_effects", f"Unity 文字角色 {key} 的描边或投影需要核对 TMP 材质后登记效果摘要",
+                         text_style_id=key, effects=effects, expected_effects_sha256=signature)
+    elif mapping and "effects_sha256" in mapping:
+        yield _issue("font_effects", f"Unity 文字角色 {key} 已无描边或投影，请核对材质并清除旧的效果摘要",
+                     text_style_id=key, effects=[])
 
 
 def sprite_issues(key, asset):
@@ -201,5 +218,5 @@ def collect_issues(builder, inputs, control_ids, page_ids):
         if style is None:
             issues.append(_issue("style_missing", f"文字角色不存在：{key}", text_style_id=key))
         else:
-            issues.extend(font_issues(config, key, style))
+            issues.extend(font_issues(inputs, config, key, style))
     return issues

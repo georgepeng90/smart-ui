@@ -74,6 +74,23 @@ def test_empty_library_has_no_registry_or_construction_side_effects(tmp_path):
     assert not result["images"] and not result["controls"] and snapshot(root) == before
 
 
+def test_digest_identifies_image_candidates_without_approving_arbitrary_button_heights(library):
+    root, store = library
+    entry = store.search_reusable(root, "", image_scope="project")["images"]["alternate"]
+    digest = entry["sha256"]
+    assert not store.search_reusable(root, digest)["images"]
+    result = store.search_reusable(root, digest.upper(), image_scope="project", width=100, height=20)
+    assert set(result["images"]) == {"alternate"}
+    assert result["images"]["alternate"]["geometry_fit"]["fits"]
+    assert not result["controls"]
+    from smartui_mcp.control_library import _image_fit
+    geometry = {"mode": "horizontal", "content_rect": {"x": 1, "y": 2, "width": 64, "height": 90},
+                "borders": {"left": 12, "top": 0, "right": 12, "bottom": 0}}
+    image = {"width": 66, "height": 94}
+    assert _image_fit(image, geometry, {"width": 606, "height": 90})["image_size"] == [608, 94]
+    assert not _image_fit(image, geometry, {"width": 606, "height": 150})["fits"]
+
+
 def test_image_scope_and_direct_uses_without_repeated_page_scans(library, monkeypatch):
     root, store = library
     before = snapshot(root)

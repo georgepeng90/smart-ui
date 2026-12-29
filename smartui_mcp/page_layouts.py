@@ -89,9 +89,10 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
                 required |= {"x", "y"}
         if kind == "image":
             required.add("asset_id")
+            optional.add("tint")
         elif kind == "text":
             required |= {"text", "text_style_id", "align", "wrap", "overflow"}
-            optional |= {"max_lines", "min_font_size"}
+            optional |= {"max_lines", "min_font_size", "vertical_align"}
         elif kind == "control":
             required |= {"control_id", "parameters"}
         elif kind == "group":
@@ -128,6 +129,8 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
             raise ValueError(f"{label} 所在的基线分组只接受不换行的单行文字")
         if kind == "image":
             _identifier(node["asset_id"], f"{label}.asset_id")
+            if "tint" in node:
+                typography.validate_paint(node["tint"], f"{label}.tint")
         elif kind == "control":
             _identifier(node["control_id"], f"{label}.control_id")
             if not isinstance(node["parameters"], dict):
@@ -144,6 +147,8 @@ def validate_definition(width, height, background, nodes, safe_area=None, checks
                 raise ValueError(f"{label}.text 含不支持的控制字符；只允许换行")
             if type(node["wrap"]) is not bool or node["align"] not in ("left", "center", "right"):
                 raise ValueError(f"{label} 的 wrap 或 align 无效")
+            if node.get("vertical_align", "top") not in ("top", "middle", "bottom"):
+                raise ValueError(f"{label}.vertical_align 只接受 top、middle 或 bottom")
             if node["overflow"] not in ("error", "clip", "shrink"):
                 raise ValueError(f"{label}.overflow 必须明确为 error、clip 或 shrink")
             if node["overflow"] == "shrink":

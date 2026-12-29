@@ -79,6 +79,19 @@ def text_node(tmp_path):
             "overflow": "error", "fill": {"color": "#FFFFFF", "opacity": 1}, "stroke": None, "shadow": None}
 
 
+def test_image_tint_multiplies_rgb_and_alpha_without_changing_the_other_instance(tmp_path, page, image_node):
+    page["nodes"] = [image_node | {"tint": {"color": "#804020", "opacity": 0.5}},
+                     image_node | {"id": "original", "x": 24}]
+    result = render_page(tmp_path / "render", page)
+    with Image.open(result["overview"]["path"]) as preview:
+        pixels = preview.convert("RGB")
+        assert pixels.getpixel((2, 2)) == pytest.approx((46, 39, 64), abs=1)
+        assert pixels.getpixel((3, 3)) == pytest.approx((73, 26, 43), abs=1)
+        assert pixels.getpixel((9, 9)) == pytest.approx((9, 58, 43), abs=1)
+        assert pixels.getpixel((23, 3)) == (255, 0, 0)
+    assert _sha(Path(image_node["source"])) == image_node["sha256"]
+
+
 def test_nine_slice_corners_offsets_and_browser_evidence(tmp_path, page, image_node):
     page["nodes"] = [image_node]
     result = render_page(tmp_path / "render", page)
@@ -194,6 +207,16 @@ def test_text_overflow_requires_explicit_clip(tmp_path, page, text_node, change)
     result = render_page(tmp_path / "clip", page)
     assert result["renderer"]["nodes"][0]["overflow"] is True
     assert Path(result["overview"]["path"]).is_file()
+
+
+def test_vertical_alignment_offsets_the_whole_text_block(tmp_path, page, text_node):
+    page["nodes"] = [dict(text_node, id=align, x=10 + i * 70, width=60, y=10,
+                         height=76, text="中文\nA", vertical_align=align)
+                     for i, align in enumerate(("top", "middle", "bottom"))]
+    nodes = render_page(tmp_path / "render", page)["renderer"]["nodes"]
+    for key in ("content_box", "visible_box"):
+        assert [item[key][1] - nodes[0][key][1] for item in nodes] == [0, 10, 20]
+        assert len({item[key][3] for item in nodes}) == 1
 
 
 def test_wrap_and_alignment_are_browser_layout(tmp_path, page, text_node):

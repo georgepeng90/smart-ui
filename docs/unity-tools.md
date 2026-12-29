@@ -15,7 +15,7 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_prepare_unity_handoff` | 传入 `expected_revision`、`handoff_id`、`request`，检查来源与实例并生成清单 |
 | `project_check_delivery` | 按 `control_ids` 和 `page_ids` 批量检查静态试排和 Unity 构建条件，可用 `verify_request_ids` 核对指定的 Editor 复验回执 |
 | `project_unity_build_context` | 读取构建配置、制作定义、已解析的控件和请求状态 |
-| `project_configure_unity_build` | 传入 `expected_revision`、`config`，设置文字角色到现有 TMP 字体资源及材质的映射 |
+| `project_configure_unity_build` | 传入 `expected_revision`、完整 `config`，设置 TMP 字体、材质、构建根目录和可选只读 Sprite |
 | `project_define_unity_recipe` | 传入 `expected_revision`、`control_id`、`recipe`；同时修改公开接口或状态时，一并传完整 `definition` 和 `expected_registry_revision`，原子保存两份资料 |
 | `project_set_unity_bindings` | 传入 `expected_revision`、`page_id`、`bindings`，保存正式页面实例的业务槽位映射 |
 | `project_prepare_unity_build` | 传入 `expected_revision`、`control_ids`、`page_ids` 和 `operation`，从当前资料生成构建请求 |
@@ -166,10 +166,17 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 ## 准备、执行与核对构建
 
-先通过 `project_configure_unity_build` 保存配置。以下示例中的 GUID 和路径应替换为工程中现有的 TextMeshPro 字体资源、材质和各自的实际 GUID。每个用于构建的文字角色都需要映射。没有文字输入时可使用空的 `fonts` 对象。
+先通过 `project_configure_unity_build` 保存配置。以下示例中的 GUID 和路径应替换为工程中现有的 TextMeshPro 字体资源、材质和各自的实际 GUID。每个用于构建的文字角色都需要映射。没有文字输入时可使用空的 `fonts` 对象。 这是整份配置，先读取 `project_unity_build_context`，保留无关的映射和构建目录。首次保存使用空修订号。
 
 ```json
 {
+  "output_root": "Assets/UINew",
+  "external_sprites": {
+    "surface.action": {
+      "path": "Assets/UINew/Sprites/Action.png",
+      "guid": "cbdc451aae5d44b6ac57580d6f350c73"
+    }
+  },
   "fonts": {
     "button-title": {
       "font_asset_path": "Assets/UI/Fonts/Button SDF.asset",
@@ -181,7 +188,24 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 }
 ```
 
-生成的控件预制体、页面预制体和构建 Sprite 分别固定输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`。正式导出使用 `Assets/SmartUI/Sprites/<asset_id>.png` 时，构建复用同一 PNG 并维护其 Sprite 导入设置。重新导出会核对已登记的 PNG 并保留 `.meta`，构建继续核对已绑定的 GUID 和导入设置。其他来源路径的 PNG 在应用时生成构建副本。待生成的控件先保存公开目录和制作定义，再准备控件构建。引用已有 Prefab 时，先保存 `external` 预览定义并登记真实资源。页面依赖的生成型控件须已登记且与当前制作输入一致。修改控件后，先应用控件构建，再准备依赖它的页面。
+### 构建目录和现有 Sprite
+
+`output_root` 是可选的 `Assets` 子目录，默认为 `Assets/SmartUI`。控件预制体、页面预制体和受管 Sprite 分别写入其下的 `Controls/`、`Pages/`、`Sprites/`。在首次构建前确定目录。修改配置不会搬迁旧资源，路径、GUID 和引用需要单独迁移。
+
+同一份 Unity Sprite 选择一种维护方式。
+
+- **SmartUI 管理。** 正式导出到 `<output_root>/Sprites/<asset_id>.png` 时，构建使用同一文件并管理 Sprite 导入设置。其他来源的图像默认生成构建副本。
+- **只读复用。** 先把实际原图登记为项目图像，再在 `external_sprites` 按图素 ID 填写已有 PNG 的工程相对路径和 GUID。与引用整个 Prefab 的 `external` 控件分开管理。准备时核对原图摘要及 GUID，执行前核对文件及 `.meta`。Editor 检查现有 Sprite 的 Single、Full Rect、尺寸、100 PPU 和 Border。静态原稿和 Unity 引用必须是同一原图。不会另建 Unity 副本或重设共享导入参数。设置不匹配时，选用正确资产或独立导入，再准备请求。
+
+新控件先保存公开目录和制作定义。引用已有 Prefab 时，先保存 `external` 预览定义并登记真实资源。修改受管控件后先应用控件构建，再准备依赖它的页面。
+
+### 映射有描边或投影的文字
+
+1. 选择现有 TMP 字体资产和同图集的材质。对照原稿核对字号、字形、行高、描边宽度和颜色、投影偏移与模糊。项目已使用的共享材质不要直接改写。设计像素不能直接换算成材质参数。
+2. 通过 `project_check_delivery` 查看 `font_effects` 问题中的 `text_style_id` 和 `expected_effects_sha256`。缺少摘要时先补齐文件和映射。实际核对材质后才把本次摘要登记到 `config.fonts[角色].effects_sha256`。样式、字体、材质或 GUID 变化后重新核对，移除效果时清掉旧确认。
+3. Editor 核对图集、描边宽度和颜色是否有效、需要的描边关键字和 `UNDERLAY_ON` 等。浏览器与 TMP 使用相同的效果留白，Unity 结合字体度量调整文字行位置。工具只能排除明显不兼容的材质，仍需在目标 Canvas 和实际文案下截图检查文字基线、效果边缘、换行与缺字。
+
+### 构建和接入
 
 在 `project_set_unity_bindings` 中按实例 ID 和公开槽位 ID 提供业务键。例如，为 `start` 实例的 `click` 槽位保存 `{"start":{"click":"menu.start"}}`。准备页面构建时核对必需绑定。业务键用于项目接入记录，事件处理和运行时绑定由项目代码实现。
 
@@ -197,7 +221,7 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 结果按实例 ID 和槽位 ID 记录嵌套槽位。每条记录包含当前预制体中实例排列容器的 `scope_file_id`，以及槽位来源预制体的 `control_id`、`guid` 和 `file_id`。两个同源实例可共享来源身份，各自在当前预制体中使用不同的实例容器。Editor 保存重开后核对各实例范围内的目标对象，SmartUI 再核对本地容器和已登记的来源。
 
-Unity Editor 构建请求与回执使用 `schema_version=3`，其中每个控件都携带公开的 `layout`。准备前会检查本次使用的页面、控件和 Sprite 是否存在 `.pending` 记录。出现标记时暂停写入并核对原请求。在更换构建工具之前，通过 `project_unity_build_context` 检查 `operations`，对 `running`、`indeterminate` 或 `reconcile_required` 的记录，先用发起执行的工具核对原回执。已执行的请求不得删除或重放。
+Unity Editor 构建请求与回执使用 `schema_version=4`，其中每个控件都携带公开的 `layout`。准备前会检查本次使用的页面、控件和 Sprite 是否存在 `.pending` 记录。出现标记时暂停写入并核对原请求。在更换构建工具之前，通过 `project_unity_build_context` 检查 `operations`，对 `running`、`indeterminate` 或 `reconcile_required` 的记录，先用发起执行的工具核对原回执。已执行的请求不得删除或重放。
 
 构建请求只能执行一次。准备后若制作资料、控件目录或构建资料的版本变化，工具复核所选目标、依赖及页面业务绑定。执行前还核对请求中的预期文件状态。执行后按目标路径、直接和依赖摘要、控件登记与实际回执核对，允许本次构建写入目标文件。即使资料版本未变，登记前仍会核对本次引用但未参与写入的预制体文件。无关页面或控件的修改不会阻断执行或登记。执行前发现相关输入已改变时，核对差异并重新准备。执行后发现冲突时，先处理冲突，再核对原请求。部分成功时只登记已核对的产物。
 
@@ -211,7 +235,7 @@ Unity Editor 构建请求与回执使用 `schema_version=3`，其中每个控件
 
 Sprite 的源文件须为 PNG，宽高均不能超过 16384 像素。登记的 JPEG 和 WebP 可先用于设计预览，准备工程请求时须提供实际的 PNG。
 
-当前构建以固定参考尺寸生成 uGUI 预制体、Sprite、TextMeshPro 文字和标准 Button，并映射页面声明的锚点与枢轴。文字支持固定字号、填色、行高、字距、水平对齐和换行，溢出策略须为 `error`。无换行符且 `wrap=false` 的单行文字可以保留 `max_lines=1`。多行上限、缩字、裁切、基线排列、描边和投影待后续适配。图像实例参数和变体换图要求源图与替换图的几何和尺寸一致。已生成预制体支持调整受管属性、页面排列和显式参数。增删节点、改变父级、更换嵌套来源、修改 Button 目标或公开槽位时，需要单独迁移。
+当前构建以固定参考尺寸生成 uGUI 预制体、Sprite、TextMeshPro 文字和标准 Button，并映射页面声明的锚点与枢轴。文字支持固定字号、填色、行高、字距、水平及垂直对齐、换行和经确认的 TMP 材质效果，溢出策略须为 `error`。无换行符且 `wrap=false` 的单行文字可以保留 `max_lines=1`。多行上限、缩字、裁切和基线排列待后续适配。图像可用 `tint` 调整单个节点的颜色及透明度。删除已受管的染色时恢复白色，未受管的本地颜色有冲突时先核对。图像实例参数和变体换图要求源图与替换图的几何和尺寸一致。已生成预制体支持调整受管属性、页面排列和显式参数。增删节点、改变父级、更换嵌套来源、修改 Button 目标或公开槽位时，需要单独迁移。
 
 准备请求返回所选页面的 `reference_size_checks`，按项目设置报告 `match`、`different` 或 `not_configured`。
 交付时按[检查清单](ui-delivery-checklists.md)记录已明确允许的尺寸例外及运行结果。人工修改受管属性后，

@@ -14,7 +14,7 @@ namespace SmartUI.UGUI.Editor
 {
     public static class PrefabBuild
     {
-        internal const int SchemaVersion = 3;
+        internal const int SchemaVersion = 4;
 
         public static object Execute(string requestPath)
         {
@@ -140,7 +140,10 @@ namespace SmartUI.UGUI.Editor
             try
             {
                 PrefabAssets.RequireAssetPath(item.Path, true);
-                BuildFiles.RequireOutputPath(item.Kind == "page" ? "Pages" : "Controls", item.Path);
+                BuildFiles.RequireOutputPath(
+                    request.OutputRoot,
+                    item.Kind == "page" ? "Pages" : "Controls",
+                    item.Path);
                 UpdateFileResult(item);
             }
             catch (Exception inspectionError)
@@ -161,19 +164,32 @@ namespace SmartUI.UGUI.Editor
             var project = BuildFiles.Read<JObject>(BuildFiles.RelativePath(request.ProjectFile));
             if (project == null || (string)project["project_id"] != request.ProjectId)
                 throw new InvalidOperationException($"Current SmartUI project does not match '{request.ProjectId}'.");
+            var config = BuildFiles.Read<JObject>(BuildFiles.RelativePath($"{request.DataRoot}/unity/construction.json"))?["config"];
+            string root = (string)config?["output_root"] ?? BuildFiles.DefaultOutputRoot;
+            if (request.OutputRoot != root || !root.StartsWith("Assets/", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Unity output root does not match the configured directory '{root}'.");
+            BuildFiles.RelativePath(root);
 
             var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var pair in request.Assets)
             {
                 BuildFiles.RequireId(pair.Key, "image");
-                if (pair.Value.OutputPath != null && !paths.Add(pair.Value.OutputPath))
-                    throw new InvalidOperationException($"Duplicate output '{pair.Value.OutputPath}'.");
                 var asset = pair.Value;
+                string spritePath = BuildResources.ImagePath(asset);
+                if (!paths.Add(spritePath))
+                    throw new InvalidOperationException($"Duplicate Sprite path '{spritePath}'.");
+                var external = config?["external_sprites"]?[pair.Key];
+                if (external != null || asset.ExternalPath != null)
+                {
+                    if (asset.OutputPath != null || asset.ExternalPath == null ||
+                        asset.ExternalPath != (string)external?["path"] || asset.ExternalGuid != (string)external?["guid"])
+                        throw new InvalidOperationException($"Read-only Sprite mapping changed for '{pair.Key}'.");
+                }
                 if (asset.OutputPath != null && asset.Path == asset.OutputPath)
                 {
                     string recordPath = $"{request.DataRoot}/sources/images/{pair.Key}.json";
-                    if (asset.Path != $"Assets/SmartUI/Sprites/{pair.Key}.png" || (string)project["images"]?[pair.Key] != recordPath)
+                    if (asset.Path != $"{root}/Sprites/{pair.Key}.png" || (string)project["images"]?[pair.Key] != recordPath)
                         throw new InvalidOperationException($"'{asset.Path}' is not the registered Sprite path for '{pair.Key}'.");
                     var record = BuildFiles.Read<JObject>(BuildFiles.RelativePath(recordPath));
                     if ((string)record?["path"] != asset.Path || (string)record?["output_path"] != asset.Path ||
@@ -206,7 +222,10 @@ namespace SmartUI.UGUI.Editor
             {
                 BuildFiles.RequireId(target.Id, "target");
                 PrefabAssets.RequireAssetPath(target.Path, true);
-                BuildFiles.RequireOutputPath(target.Kind == "page" ? "Pages" : "Controls", target.Path);
+                BuildFiles.RequireOutputPath(
+                    request.OutputRoot,
+                    target.Kind == "page" ? "Pages" : "Controls",
+                    target.Path);
                 if (!(target.Kind is "base" or "page" or "variant") || !keys.Add(target.Kind + "/" + target.Id) ||
                     !paths.Add(target.Path) || target.Nodes == null || target.Overrides == null || target.Slots == null ||
                     target.Expected == null || !Positive(target.Width) || !Positive(target.Height))
@@ -348,7 +367,8 @@ namespace SmartUI.UGUI.Editor
                         BuildResources.ImageRect(resources.Image(node.AssetId), NodeRect(node));
                         break;
                     case "text":
-                        if (node.Text == null || node.Wrap == null || !(node.Align is "left" or "center" or "right") || node.Overflow != "error")
+                        if (node.Text == null || node.Wrap == null || !(node.Align is "left" or "center" or "right") ||
+                            !(node.VerticalAlign is "top" or "middle" or "bottom") || node.Overflow != "error")
                             throw new InvalidOperationException($"'{node.Id}' requires fixed TMP text with overflow 'error'.");
                         resources.Font(node.TextStyleId);
                         break;
@@ -445,8 +465,15 @@ namespace SmartUI.UGUI.Editor
             // Compare that contract to the live field without rewriting a legacy baseline.
             var expectedManaged = (JObject)state.Managed.DeepClone();
             foreach (var field in old.managed.Properties())
-                if (field.Name.EndsWith("/m_PixelsPerUnitMultiplier", StringComparison.Ordinal) && expectedManaged.Property(field.Name) == null)
+            {
+                if (expectedManaged.Property(field.Name) != null)
+                    continue;
+                if (field.Name.EndsWith("/m_PixelsPerUnitMultiplier", StringComparison.Ordinal))
                     expectedManaged.Add(field.Name, 1.0);
+                // An untinted Image can opt into tinting only if its unmanaged color is still white.
+                if (field.Name.EndsWith("/m_Color", StringComparison.Ordinal))
+                    expectedManaged.Add(field.Name, JArray.FromObject(new[] { 1d, 1d, 1d, 1d }));
+            }
             ManagedProperties.RequireEqual(old.managed, expectedManaged, target.Path + " (SmartUI import baseline and design pixel scale)");
             if (state.DirectSha256 != target.DirectSha256)
             {
@@ -530,7 +557,7 @@ namespace SmartUI.UGUI.Editor
                     root.SetActive(false);
                 }
                 var graph = new PrefabGraph(request, resources, target, root, create);
-                var properties = graph.Properties(true);
+                var properties = graph.Properties(true, previous?.Managed);
                 var desired = properties.Desired();
                 // Unity initially gives a variant root local width and height even when equal to its base.
                 // Release only those axes that should inherit, preserving all other instance overrides.
@@ -599,7 +626,7 @@ namespace SmartUI.UGUI.Editor
                             continue;
                         result.ManagedDifferences ??= new JObject();
                         if (!multiplier)
-                            desired ??= graph.Properties(true).Desired();
+                            desired ??= graph.Properties(true, baseline).Desired();
                         result.ManagedDifferences[key] = new JObject
                         {
                             ["baseline"] = baseline[key]?.DeepClone(),

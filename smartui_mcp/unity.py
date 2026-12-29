@@ -315,7 +315,8 @@ class UnityStore:
             selected = [key for key, item in snapshot.effective.items() if matches_control(query, key, item)]
             entries = self._control_entries(snapshot, snapshot.uses(selected))
             return snapshot.versions() | search_library(
-                snapshot.source, entries, snapshot.construction["recipes"], query, image_scope, size)
+                snapshot.source, entries, snapshot.construction["recipes"], query, image_scope, size,
+                (snapshot.construction["config"] or {}).get("external_sprites", {}))
 
     def inspect_control(self, project_root, control_id, *, parameters=None, width=None, height=None):
         from .control_library import inspect_instance, requested_size

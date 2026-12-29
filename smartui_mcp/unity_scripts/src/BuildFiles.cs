@@ -42,9 +42,14 @@ namespace SmartUI.UGUI.Editor
             return current;
         }
 
-        internal static void RequireOutputPath(string directory, string path)
+        internal const string DefaultOutputRoot = "Assets/SmartUI";
+
+        internal static void RequireOutputPath(
+            string outputRoot,
+            string directory,
+            string path)
         {
-            string root = "Assets/SmartUI/" + directory;
+            string root = outputRoot + "/" + directory;
             if (!path.StartsWith(root + "/", StringComparison.Ordinal))
                 throw new InvalidOperationException($"Unity output '{path}' must be inside '{root}'.");
         }

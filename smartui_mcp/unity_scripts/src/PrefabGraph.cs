@@ -209,7 +209,10 @@ namespace SmartUI.UGUI.Editor
             var properties = new ManagedProperties();
             if (target.Kind == "variant")
             {
-                AddVariantProperties(properties, desired);
+                AddVariantProperties(
+                    properties,
+                    desired,
+                    baseline);
                 return properties;
             }
             var buttonNode = target.Button?.TargetGraphic;
@@ -242,6 +245,23 @@ namespace SmartUI.UGUI.Editor
                     case "image":
                         var image = RequireSingle<Image>(item);
                         var imageAsset = resources.Image(node.AssetId);
+                        if (node.Tint != null || baseline?[node.Id + "/m_Color"] != null)
+                        {
+                            var tint = Color.white;
+                            if (node.Tint != null)
+                            {
+                                if (!ColorUtility.TryParseHtmlString(node.Tint.Color, out tint) ||
+                                    !(node.Tint.Opacity >= 0 && node.Tint.Opacity <= 1))
+                                    throw new InvalidOperationException($"Invalid image tint on '{node.Id}'.");
+                                tint.a = node.Tint.Opacity;
+                            }
+                            Own(
+                                properties,
+                                node.Id,
+                                image,
+                                "m_Color",
+                                tint);
+                        }
                         Own(properties, node.Id, image, "m_Sprite", desired ? BuildResources.LoadSprite(imageAsset) : null);
                         Own(properties, node.Id, image, "m_Type", (int)(BuildResources.Sliced(imageAsset) ? Image.Type.Sliced : Image.Type.Simple));
                         if (BuildResources.Sliced(imageAsset) || baseline?[node.Id + "/m_PixelsPerUnitMultiplier"] != null)
@@ -249,7 +269,11 @@ namespace SmartUI.UGUI.Editor
                         Own(properties, node.Id, image, "m_RaycastTarget", node.Id == buttonNode);
                         break;
                     case "text":
-                        AddText(properties, node, RequireSingle<TextMeshProUGUI>(item));
+                        AddText(
+                            properties,
+                            node,
+                            RequireSingle<TextMeshProUGUI>(item),
+                            desired || baseline?[node.Id + "/m_margin.x"] != null);
                         break;
                     case "control":
                         var instance = instances[node.Id];
@@ -306,7 +330,11 @@ namespace SmartUI.UGUI.Editor
             fields.RectLayout(key + "/rect", value, stretch ? Vector2.zero : TopLeft, stretch ? Vector2.one : TopLeft, TopLeft, rect);
         }
 
-        void AddText(ManagedProperties fields, Node node, TextMeshProUGUI text)
+        void AddText(
+            ManagedProperties fields,
+            Node node,
+            TextMeshProUGUI text,
+            bool manageMargins)
         {
             Own(fields, node.Id, text, "m_text", node.Text);
             Own(fields, node.Id, text, "m_HorizontalAlignment", (int)(node.Align switch
@@ -314,7 +342,18 @@ namespace SmartUI.UGUI.Editor
                 "left" => HorizontalAlignmentOptions.Left, "center" => HorizontalAlignmentOptions.Center,
                 "right" => HorizontalAlignmentOptions.Right, _ => throw new InvalidOperationException($"Unsupported text alignment '{node.Align}'.")
             }));
-            Own(fields, node.Id, text, "m_VerticalAlignment", (int)VerticalAlignmentOptions.Middle);
+            Own(
+                fields,
+                node.Id,
+                text,
+                "m_VerticalAlignment",
+                (int)(node.VerticalAlign switch
+                {
+                    "top" => VerticalAlignmentOptions.Top,
+                    "middle" => VerticalAlignmentOptions.Middle,
+                    "bottom" => VerticalAlignmentOptions.Bottom,
+                    _ => throw new InvalidOperationException($"Unsupported vertical alignment '{node.VerticalAlign}'.")
+                }));
             Own(fields, node.Id, text, "m_TextWrappingMode", (int)(node.Wrap == true ? TextWrappingModes.Normal : TextWrappingModes.NoWrap));
             Own(fields, node.Id, text, "m_overflowMode", (int)TextOverflowModes.Overflow);
             Own(fields, node.Id, text, "m_isRichText", false);
@@ -322,7 +361,15 @@ namespace SmartUI.UGUI.Editor
             Own(fields, node.Id, text, "m_enableAutoSizing", false);
             Own(fields, node.Id, text, "m_RaycastTarget", false);
             foreach (var field in TextStyleValues(node.TextStyleId, false))
-                Own(fields, node.Id, text, field.Key, field.Value);
+            {
+                if (manageMargins || !field.Key.StartsWith("m_margin.", StringComparison.Ordinal))
+                    Own(
+                        fields,
+                        node.Id,
+                        text,
+                        field.Key,
+                        field.Value);
+            }
         }
 
         Dictionary<string, object> TextStyleValues(string id, bool channels)
@@ -333,8 +380,17 @@ namespace SmartUI.UGUI.Editor
             color.a *= style.Fill.Opacity;
             float emScale = style.FontSize * 0.01f;
             float fontLine = font.faceInfo.lineHeight * style.FontSize / font.faceInfo.pointSize * font.faceInfo.scale;
+            // TMP 从升部到降部排字。将设计行高多出的空间均分到首行上方与末行下方。
+            float glyphBox = (font.faceInfo.ascentLine - font.faceInfo.descentLine) *
+                style.FontSize / font.faceInfo.pointSize * font.faceInfo.scale;
+            float leading = (style.LineHeight - glyphBox) / 2;
+            float Inset(string edge) => style.EffectInsets?[edge] ?? 0;
             var values = new Dictionary<string, object>
             {
+                ["m_margin.x"] = Inset("left"),
+                ["m_margin.y"] = Inset("top") + leading,
+                ["m_margin.z"] = Inset("right"),
+                ["m_margin.w"] = Inset("bottom") + leading,
                 ["m_fontAsset"] = font, ["m_sharedMaterial"] = material, ["m_fontSize"] = style.FontSize,
                 ["m_fontSizeBase"] = style.FontSize, ["m_lineSpacing"] = (style.LineHeight - fontLine) / emScale,
                 ["m_characterSpacing"] = style.LetterSpacing / emScale
@@ -378,7 +434,10 @@ namespace SmartUI.UGUI.Editor
             }
         }
 
-        void AddVariantProperties(ManagedProperties fields, bool desired)
+        void AddVariantProperties(
+            ManagedProperties fields,
+            bool desired,
+            JObject baseline)
         {
             string sourcePath = request.Controls[target.BaseControlId].Path;
             // A variant can override only generated image and text nodes in its base hierarchy.
@@ -399,9 +458,19 @@ namespace SmartUI.UGUI.Editor
                 var style = target.Overrides.SingleOrDefault(entry => entry.NodeId == id && entry.Property == "text_style_id");
                 var styles = desired && style != null ? TextStyleValues((string)style.Value, true) : null;
                 foreach (string stylePath in new[] { "m_fontAsset", "m_sharedMaterial", "m_fontSize", "m_fontSizeBase", "m_lineSpacing",
-                             "m_characterSpacing", "m_fontColor.r", "m_fontColor.g", "m_fontColor.b", "m_fontColor.a" })
+                             "m_characterSpacing", "m_fontColor.r", "m_fontColor.g", "m_fontColor.b", "m_fontColor.a",
+                             "m_margin.x", "m_margin.y", "m_margin.z", "m_margin.w" })
                 {
-                    fields.Local(id + "/override/" + stylePath, root, component, sourcePath, stylePath, style != null, styles?[stylePath]);
+                    string key = id + "/override/" + stylePath;
+                    if (desired || baseline?[key] != null || !stylePath.StartsWith("m_margin.", StringComparison.Ordinal))
+                        fields.Local(
+                            key,
+                            root,
+                            component,
+                            sourcePath,
+                            stylePath,
+                            style != null,
+                            styles?[stylePath]);
                 }
             }
             foreach (var entry in target.Overrides)

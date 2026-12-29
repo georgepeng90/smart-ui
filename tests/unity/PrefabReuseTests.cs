@@ -39,6 +39,7 @@ namespace SmartUI.UGUI.Editor.Tests
                 tests.ReusesRegisteredExportAndPreservesItsSpriteIdentity,
                 tests.ChecksSlicedScaleAndAdoptsOnlyMatchingLegacyValues,
                 tests.TracksMultiplierOnlyWhileDesignUsesSlicing,
+                tests.AddsAndRemovesTintWithoutOverwritingLocalColor,
                 tests.ReportsEditedSpriteSettingsWithTheirExportSource,
                 tests.ReadsHostCanvasWithoutChangingResolutionAdaptation,
                 tests.ChecksLoadedSlicedImagesAgainstTheirEffectivePrefab,
@@ -136,8 +137,14 @@ namespace SmartUI.UGUI.Editor.Tests
             BuildFiles.Write(requestPath, request, replace: true);
             Assert.Throws<InvalidOperationException>(() => PrefabBuild.Execute(requestPath));
             Assert.That(File.Exists(BuildFiles.RelativePath(resultPath)), Is.False);
-            Assert.Throws<InvalidOperationException>(() => BuildFiles.RequireOutputPath("Sprites", dataRoot + "/image.png"));
-            Assert.Throws<InvalidOperationException>(() => BuildFiles.RequireOutputPath("Sprites", output + "/Sprites-other/image.png"));
+            Assert.Throws<InvalidOperationException>(() => BuildFiles.RequireOutputPath(
+                output,
+                "Sprites",
+                dataRoot + "/image.png"));
+            Assert.Throws<InvalidOperationException>(() => BuildFiles.RequireOutputPath(
+                output,
+                "Sprites",
+                output + "/Sprites-other/image.png"));
         }
 
         void RejectsReceiptWithoutSchemaVersion()
@@ -612,6 +619,54 @@ namespace SmartUI.UGUI.Editor.Tests
             importer.spriteBorder = new Vector4(1, 2, 3, 4);
             importer.SaveAndReimport();
             Conflict("Sprite.border");
+        }
+
+        void AddsAndRemovesTintWithoutOverwritingLocalColor()
+        {
+            void Tint(BuildRequest request)
+            {
+                var main = request.Targets.Single(item => item.Kind == "base");
+                main.Nodes.Single(item => item.Id == "art").Tint = new Paint { Color = "#FF0000", Opacity = 0.5f };
+                main.DirectSha256 = new string('e', 64);
+            }
+
+            var path = TargetPath("base");
+            Color Saved() => AssetDatabase.LoadAssetAtPath<GameObject>(path).GetComponentInChildren<Image>().color;
+            Run(
+                "apply",
+                false,
+                true);
+            Run(
+                "apply",
+                false,
+                true,
+                configure: Tint);
+            var tinted = Color.red;
+            tinted.a = 0.5f;
+            Assert.That(Saved(), Is.EqualTo(tinted));
+            Run(
+                "apply",
+                false,
+                true);
+            Assert.That(Saved(), Is.EqualTo(Color.white));
+            var root = PrefabUtility.LoadPrefabContents(path);
+            try
+            {
+                root.GetComponentInChildren<Image>().color = Color.yellow;
+                PrefabUtility.SaveAsPrefabAsset(
+                    root,
+                    path,
+                    out bool saved);
+                Assert.That(saved, Is.True);
+            }
+            finally { PrefabUtility.UnloadPrefabContents(root); }
+            Run(
+                "apply",
+                false,
+                true,
+                success: false,
+                configure: Tint);
+            Assert.That(Saved(), Is.EqualTo(Color.yellow));
         }
 
         void TracksMultiplierOnlyWhileDesignUsesSlicing()

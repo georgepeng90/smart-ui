@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from PIL import Image
 
-from .layout import SCHEMA_MIGRATION_BACKUPS, UNITY_SPRITES, ProjectLayout, map_state_paths, require_storage_name
+from .layout import SCHEMA_MIGRATION_BACKUPS, UNITY_OUTPUT_ROOT, ProjectLayout, map_state_paths, require_storage_name
 
 
 class ProjectError(RuntimeError):
@@ -636,10 +636,23 @@ class ProjectStore:
             state, revision = self._read(root)
             self._revision(root, expected_revision, revision)
             component, _, _, _ = self._review_run(state, component_id)
-            self._load_program(ProjectLayout(root), self._component_program(state, component["spec"]))
-            plan = prepare_exports(str(root), state["paths"], state, component_id, exports)
+            layout = ProjectLayout(root)
+            self._load_program(layout, self._component_program(state, component["spec"]))
+            sprite_directory = f"{UNITY_OUTPUT_ROOT}/Sprites"
+            external_paths = set()
+            if layout.is_unity:
+                from .unity_builds import read_construction
+                construction, _ = read_construction(root)
+                config = construction["config"] or {}
+                sprite_directory = f"{config.get('output_root', UNITY_OUTPUT_ROOT)}/Sprites"
+                external_paths = {item["path"].casefold() for item in config.get("external_sprites", {}).values()}
+            plan = prepare_exports(str(root), state["paths"], state, component_id, exports,
+                                   sprite_directory=sprite_directory)
+            for item in plan["items"]:
+                if item["write_output"] and item["output_path"].casefold() in external_paths:
+                    raise ProjectError(f"导出不能覆盖只读 Sprite：{item['output_path']}")
             direct_sprites = {item["asset_id"] for item in plan["items"] if item["write_output"]
-                              and item["output_path"] == f"{UNITY_SPRITES}/{item['asset_id']}.png"}
+                              and item["output_path"] == f"{sprite_directory}/{item['asset_id']}.png"}
             if direct_sprites:
                 from .unity_builds import UnityBuildStore
                 UnityBuildStore()._ensure_idle(root, asset_ids=direct_sprites)

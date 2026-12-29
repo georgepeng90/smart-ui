@@ -67,7 +67,7 @@ def _number(value, label, *, minimum=-math.inf, maximum=math.inf):
     return int(value) if isinstance(value, float) and value.is_integer() else value
 
 
-def _appearance(value, label, **limits):
+def validate_paint(value, label, **limits):
     _fields(value, {"color", "opacity", *limits}, label)
     color = value["color"]
     if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
@@ -182,11 +182,11 @@ def validate_typography(value, project_root, references, *, verify_fonts=True):
             raise ValueError(f"{label}.size_id 引用不存在的字号档位：{style['size_id']}")
         _positive_integer(style["line_height"], f"{label}.line_height")
         style["letter_spacing"] = _number(style["letter_spacing"], f"{label}.letter_spacing")
-        _appearance(style["fill"], f"{label}.fill")
+        validate_paint(style["fill"], f"{label}.fill")
         if style["stroke"] is not None:
-            _appearance(style["stroke"], f"{label}.stroke", width=0)
+            validate_paint(style["stroke"], f"{label}.stroke", width=0)
         if style["shadow"] is not None:
-            _appearance(style["shadow"], f"{label}.shadow", offset_x=-math.inf, offset_y=-math.inf, blur=0)
+            validate_paint(style["shadow"], f"{label}.shadow", offset_x=-math.inf, offset_y=-math.inf, blur=0)
         _validate_evidence(style["evidence"], references, f"{label}.evidence")
 
         path_field = f"{label}.font_path"
@@ -222,6 +222,24 @@ def style_digest(typography, style_id):
     del fields["font_path"]
     payload = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def visible_effects(style):
+    return [key for key in ("stroke", "shadow") if style.get(key) and style[key]["opacity"] > 0
+            and (key != "stroke" or style[key]["width"] > 0)]
+
+
+def effect_insets(style):
+    """按设计像素给描边和字形投影留出空间，浏览器与 Unity 使用同一个内容框。"""
+    effects = visible_effects(style)
+    edge = style["stroke"]["width"] / 2 if "stroke" in effects else 0
+    if "shadow" not in effects:
+        return dict.fromkeys(("left", "top", "right", "bottom"), edge)
+    shadow = style["shadow"]
+    spread = math.ceil(2 * shadow["blur"]) + 1 if shadow["blur"] > 0 else 0
+    dx, dy = shadow["offset_x"], shadow["offset_y"]
+    return {"left": max(edge, spread - dx), "right": max(edge, spread + dx),
+            "top": max(edge, spread - dy), "bottom": max(edge, spread + dy)}
 
 
 def _paint_description(effect):

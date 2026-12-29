@@ -1,6 +1,8 @@
 # SmartUI PhotoCraft 本地制作插件
 
-SmartUI PhotoCraft v0.28.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
+SmartUI PhotoCraft v0.29.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
+
+外部设计、部分参考和自主设计可以使用同一套控件库与可编辑布局。Agent 负责理解来源、区分固定视觉和动态内容，按[设计导入流程](docs/project-tools.md#批量导入可编辑设计)登记原图和布局。SmartUI 负责控件、文字角色、静态试排和正式构建。已导入工程的兼容 Sprite 可以按路径和 GUID 只读复用。最终画面与交互在项目实际入口核对。
 
 ## 安装
 
@@ -42,7 +44,7 @@ codex plugin add smartui-photocraft@smartui-local
 
 创建 SmartUI 项目时，将工程绝对路径传给 `project_root`。所有项目资料统一保存在项目根目录的 `smart-ui/`，项目索引为 `smart-ui/project.json`。`project_create` 不接收资料目录参数，返回的 `data_root` 为 `smart-ui`。参考、程序、组件规格、可编辑源文件、布局、导出清单、预览和 Unity 登记资料都保存在该目录。普通项目 PNG 导出到 `smart-ui/exports/`。通过项目工具更新受管资料，历史从 Git 查看。
 
-将 `smart-ui/` 及其 `.gitattributes`、工程根目录的忽略规则和实际使用的交付文件一并纳入业务项目 Git 仓库。Unity 交付图元 PNG 写入调用者指定的 `Assets` 子目录。正式导出使用 `Assets/SmartUI/Sprites/<asset_id>.png` 时，Unity 构建直接复用同一文件。生成的控件预制体、页面预制体和构建 Sprite 固定输出到 `Assets/SmartUI/Controls/`、`Assets/SmartUI/Pages/` 和 `Assets/SmartUI/Sprites/`。人工维护的业务文档可放在项目已有的 `Docs/` 等目录。Unity 资源应随资源保存 Unity 生成的 `.meta`。目录与调用示例见[工程目录与持久化路径](docs/project-tools.md#工程目录与持久化路径)。
+项目持久资料包含 `smart-ui/` 及其 `.gitattributes`、根目录的忽略规则和实际使用的交付文件。提交时遵循项目约定并保留 Unity 资源的 `.meta`。构建根目录由 `output_root` 指定，默认为 `Assets/SmartUI`。控件、页面和受管 Sprite 分别写入该目录的 `Controls/`、`Pages/`、`Sprites/`。业务规则保留在项目指定文档，临时截图和比较材料不进入正式资料。详见[工程目录](docs/project-tools.md#工程目录与持久化路径)与[Unity 配置](docs/unity-tools.md#准备执行与核对构建)。
 
 `.smartui/` 是 Git 忽略的本机目录，保存缓存、临时文件、诊断、锁和 schema 升级迁移备份。停止工具后可清理本机数据，清理前请另存仍需保留的迁移备份。其他成员取得业务项目提交后，可以用自己机器上的依赖继续制作。项目锁和 revision 检查当前目录的并发操作，跨分支冲突由团队在 Git 中处理。
 
