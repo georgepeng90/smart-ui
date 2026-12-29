@@ -424,3 +424,56 @@ def test_image_id_case_collision_is_rejected_before_replacing_image(store, proje
     image = store.get_image(root, "icon")["image"]
     assert Path(image["path"]).read_bytes() == original.read_bytes()
     assert store.context(root)["revision"] == registered["revision"]
+
+
+def test_reference_and_index_commit_together_and_identical_orphan_can_be_adopted(store, project, tmp_path, monkeypatch):
+    import os
+    root = Path(project["project_root"])
+    source = tmp_path / "picture.png"
+    Image.new("RGB", (4, 4), "red").save(source)
+    archive = root / "smart-ui/references/button/picture.png"
+    replace = os.replace
+
+    def fail_index(old, new):
+        if Path(new).name == "project.json":
+            raise OSError("index busy")
+        replace(old, new)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_index)
+        with pytest.raises(ProjectError, match="已恢复"):
+            store.import_reference(str(root), project["revision"], "button", str(source))
+    assert not archive.exists()
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    archive.write_bytes(b"unrelated")
+    with pytest.raises(ValueError, match="不能覆盖"):
+        store.import_reference(str(root), project["revision"], "button", str(source))
+    assert archive.read_bytes() == b"unrelated"
+    archive.write_bytes(source.read_bytes())
+    stored = store.import_reference(str(root), project["revision"], "button", str(source))
+    assert stored["data"]["references"]["button"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def test_failed_rollback_preserves_backup_and_manifest(store, project, monkeypatch):
+    import os
+    from smartui_mcp.layout import ProjectLayout
+    layout = ProjectLayout(Path(project["project_root"]))
+    first, second, third = [layout.persistent(key + ".txt") for key in ("one", "two", "three")]
+    first.write_bytes(b"original")
+    second.write_bytes(b"other original")
+    replace = os.replace
+
+    def fail(old, new):
+        if Path(new) == third or (Path(new) == first and str(old).endswith(".restore")):
+            raise OSError("unavailable")
+        replace(old, new)
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(ProjectError, match="保留备份"):
+        store._publish_batch(layout, {first: b"changed", second: b"second", third: b"third"})
+    assert second.read_bytes() == b"other original"
+    [manifest] = (layout.root / ".smartui/recovery").glob("*/restore.json")
+    backup = json.loads(manifest.read_bytes())[first.relative_to(layout.root).as_posix()]
+    assert (manifest.parent / backup).read_bytes() == b"original"
+    restored = json.loads(manifest.read_bytes())[second.relative_to(layout.root).as_posix()]
+    assert (manifest.parent / restored).read_bytes() == b"other original"

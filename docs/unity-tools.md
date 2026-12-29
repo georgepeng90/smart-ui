@@ -21,6 +21,7 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_prepare_unity_build` | 传入 `expected_revision`、`control_ids`、`page_ids` 和 `operation`，从当前资料生成构建请求 |
 | `project_execute_unity_build` | 传入 `request_id`，通过目标 Editor 执行该请求并核对结果 |
 | `project_reconcile_unity_build` | 传入同一个 `request_id`，只核对已有执行结果和资源 |
+| `project_recover_unity_build` | 核对中断请求的输出差异。确认执行已停止且文件未变化后可关闭该请求 |
 
 公开目录的版本来自 `project_unity_context`，由 `smart-ui/unity/registry.json` 中的登记格式、控件、预制体信息和接入计划决定。页面引用变化会更新文档摘要 `document_sha256`，该摘要不参与目录版本计算。构建配置、制作定义与业务绑定共用 `project_unity_build_context` 的 `revision`，对应 `smart-ui/unity/construction.json`。两种记录首次写入时分别使用 `expected_revision: null`，之后使用各自的最新版本。请求记录制作资料、控件目录和构建资料的版本，用于判断执行和登记前是否需要复核所选内容。
 
@@ -223,11 +224,19 @@ SmartUI 通过同一个绝对工程路径发现并调用 Unity Pipeline 注册�
 
 Unity Editor 构建请求与回执使用 `schema_version=4`，其中每个控件都携带公开的 `layout`。准备前会检查本次使用的页面、控件和 Sprite 是否存在 `.pending` 记录。出现标记时暂停写入并核对原请求。在更换构建工具之前，通过 `project_unity_build_context` 检查 `operations`，对 `running`、`indeterminate` 或 `reconcile_required` 的记录，先用发起执行的工具核对原回执。已执行的请求不得删除或重放。
 
-构建请求只能执行一次。准备后若制作资料、控件目录或构建资料的版本变化，工具复核所选目标、依赖及页面业务绑定。执行前还核对请求中的预期文件状态。执行后按目标路径、直接和依赖摘要、控件登记与实际回执核对，允许本次构建写入目标文件。即使资料版本未变，登记前仍会核对本次引用但未参与写入的预制体文件。无关页面或控件的修改不会阻断执行或登记。执行前发现相关输入已改变时，核对差异并重新准备。执行后发现冲突时，先处理冲突，再核对原请求。部分成功时只登记已核对的产物。
+构建请求只能执行一次。准备后若制作资料、控件目录或构建资料的版本变化，工具复核所选目标、依赖及页面业务绑定。执行前还核对请求中的预期文件状态。执行后按目标路径、直接和依赖摘要、控件登记与实际回执核对，允许本次构建写入目标文件。即使资料版本未变，登记前仍会核对本次引用但未参与写入的预制体文件。无关页面或控件的修改不会阻断执行或登记。执行前发现相关输入已改变时，核对差异并重新准备。执行后发现冲突时，先处理冲突，再核对原请求。失败且已完整恢复的请求只记录执行结果，不更新控件登记。
 
 查询操作列表和检查能否开始构建时读取 `operation.json`。已结束请求的明细缺失不阻断新构建。执行或核对指定请求时必须验证对应的 `request.json`，重新导出构建目录中的 Sprite 时也须检查未完成请求是否使用该图像。
 
-遇到超时、结果缺失或结果核对失败时，保留当前请求 ID，使用 `project_reconcile_unity_build` 检查同一次执行留下的文件。未完成核对的请求会阻止新构建。若 Editor 中断后始终没有完整结果，或资源留有 `.pending`，需要人工核对请求、目标文件及其 `.meta`、成功基线和中断记录。当前工具只报告状态和冲突，尚无自动补回执、回滚或解锁操作。
+### 预检、回滚与中断恢复
+
+先看整批结果。目标冲突分别列在对应项下，预检中没有冲突的目标仍显示计划动作。执行时若预检不通过，未执行的目标标为 `skipped`。直接声明的文字在导入图片前检查字形和排版。依赖实际嵌套实例或变体的文字还要在组装后检查。
+
+可捕获的执行错误会触发本批次回滚，范围包括实际写入的 Sprite、Prefab、对应的 `.meta` 和导入基线。核对 `touched_assets`、`restored_assets` 和每项状态。若 `recovery_required=true`，保护 `recovery_path` 下的备份和 `restore.json`，按清单逐项核对文件。Unity 进程被终止时可能来不及回滚，先查看 `.smartui/recovery/unity-<request_id>/`。不要清理尚未核对的备份。
+
+1. `plan` 或 `verify` 超时不会阻止新请求。对于可能写入资源的 `apply`，保留 `request_id`，先调用 `project_reconcile_unity_build` 核对原回执，不要重放。
+2. 回执缺失或无法核对时，调用 `project_recover_unity_build(project_root, request_id)` 查看 `has_result` 和 `differences`。它默认不写文件。若有差异，先核对 Prefab、Sprite、各自的 `.meta`、基线及 `.pending`，根据备份恢复或核实实际产物。
+3. 仅在确认 Editor 已停止该请求、没有待登记结果且文件与执行前一致时，传入 `confirm_stopped=true`。工具再次检查后将原请求关闭为失败，防止迟到的写入。之后可准备新请求。关闭操作不改 Unity 资源，也不补造回执。
 
 页面实例变宽或变高时，绝对定位的内部子节点按 `unity_adaptation` 中的锚点响应父级尺寸变化。未指定时保持左上角和原宽高。行、列和叠放分组根据剩余空间重新排列。准备 Unity 请求会逐层比对实际图像矩形和文字位置，检查静态锚点能否复现该尺寸下的排版。浏览器按边取整，单边差异允许半个像素。无法复现时按报错的实例路径修正锚点、缩放方式或尺寸。此检查只覆盖所请求的布局，不保证运行中任意尺寸都能重排。
 

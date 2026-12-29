@@ -129,6 +129,10 @@ namespace SmartUI.UGUI.Editor
         public int SchemaVersion;
         public string RequestId, RequestSha256, Status, Error;
         public TargetResult[] Targets;
+        public string[] TouchedAssets = System.Array.Empty<string>();
+        public string[] RestoredAssets = System.Array.Empty<string>();
+        public bool RecoveryRequired;
+        public string RecoveryPath;
     }
 
     internal sealed class TargetResult

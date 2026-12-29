@@ -273,7 +273,8 @@ namespace SmartUI.UGUI.Editor
                             properties,
                             node,
                             RequireSingle<TextMeshProUGUI>(item),
-                            desired || baseline?[node.Id + "/m_margin.x"] != null);
+                            desired || baseline?[node.Id + "/m_margin.x"] != null,
+                            resources);
                         break;
                     case "control":
                         var instance = instances[node.Id];
@@ -330,11 +331,12 @@ namespace SmartUI.UGUI.Editor
             fields.RectLayout(key + "/rect", value, stretch ? Vector2.zero : TopLeft, stretch ? Vector2.one : TopLeft, TopLeft, rect);
         }
 
-        void AddText(
+        static void AddText(
             ManagedProperties fields,
             Node node,
             TextMeshProUGUI text,
-            bool manageMargins)
+            bool manageMargins,
+            BuildResources resources)
         {
             Own(fields, node.Id, text, "m_text", node.Text);
             Own(fields, node.Id, text, "m_HorizontalAlignment", (int)(node.Align switch
@@ -360,7 +362,10 @@ namespace SmartUI.UGUI.Editor
             Own(fields, node.Id, text, "m_parseCtrlCharacters", false);
             Own(fields, node.Id, text, "m_enableAutoSizing", false);
             Own(fields, node.Id, text, "m_RaycastTarget", false);
-            foreach (var field in TextStyleValues(node.TextStyleId, false))
+            foreach (var field in TextStyleValues(
+                node.TextStyleId,
+                false,
+                resources))
             {
                 if (manageMargins || !field.Key.StartsWith("m_margin.", StringComparison.Ordinal))
                     Own(
@@ -372,7 +377,10 @@ namespace SmartUI.UGUI.Editor
             }
         }
 
-        Dictionary<string, object> TextStyleValues(string id, bool channels)
+        static Dictionary<string, object> TextStyleValues(
+            string id,
+            bool channels,
+            BuildResources resources)
         {
             var (style, font, material) = resources.Font(id);
             if (!ColorUtility.TryParseHtmlString(style.Fill.Color, out var color) || style.Fill.Opacity is < 0 or > 1)
@@ -456,7 +464,10 @@ namespace SmartUI.UGUI.Editor
                 if (component is not TextMeshProUGUI)
                     continue;
                 var style = target.Overrides.SingleOrDefault(entry => entry.NodeId == id && entry.Property == "text_style_id");
-                var styles = desired && style != null ? TextStyleValues((string)style.Value, true) : null;
+                var styles = desired && style != null ? TextStyleValues(
+                    (string)style.Value,
+                    true,
+                    resources) : null;
                 foreach (string stylePath in new[] { "m_fontAsset", "m_sharedMaterial", "m_fontSize", "m_fontSizeBase", "m_lineSpacing",
                              "m_characterSpacing", "m_fontColor.r", "m_fontColor.g", "m_fontColor.b", "m_fontColor.a",
                              "m_margin.x", "m_margin.y", "m_margin.z", "m_margin.w" })
@@ -502,22 +513,57 @@ namespace SmartUI.UGUI.Editor
             return BuildResources.LoadSprite(replacement);
         }
 
+        // Reuse the exact TMP layout fields before importing any Sprite. Nested overrides
+        // are checked against the assembled prefab inside the same rollback boundary.
+        internal static void CheckDeclaredText(Target target, BuildResources resources)
+        {
+            var labels = target.Nodes.Where(node => node.Kind == "text").ToArray();
+            if (labels.Length == 0)
+                return;
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.NewPreviewScene();
+            try
+            {
+                foreach (var node in labels)
+                {
+                    var go = PrefabAssets.NewRect(NodeName(node.Id), scene);
+                    ((RectTransform)go.transform).sizeDelta = new Vector2(node.Width, node.Height);
+                    var label = go.AddComponent<TextMeshProUGUI>();
+                    var properties = new ManagedProperties();
+                    AddText(
+                        properties,
+                        node,
+                        label,
+                        true,
+                        resources);
+                    properties.Apply();
+                    CheckLabel(label);
+                }
+            }
+            finally
+            {
+                UnityEditor.SceneManagement.EditorSceneManager.ClosePreviewScene(scene);
+            }
+        }
+
         internal void RequireTextFits()
         {
             foreach (var label in root.GetComponentsInChildren<TextMeshProUGUI>(true))
-            {
-                if (label.font == null || label.fontSharedMaterial == null)
-                    throw new InvalidOperationException($"'{label.name}' requires a TMP font and material.");
-                if (string.IsNullOrEmpty(label.text))
-                    continue;
-                if (!label.font.HasCharacters(label.text.Replace("\n", ""), out uint[] missing, false, false))
-                    throw new InvalidOperationException($"'{label.name}' TMP font does not have imported glyphs {string.Join(", ", missing.Select(glyph => $"U+{glyph:X4}"))}.");
-                var size = label.rectTransform.rect.size;
-                var width = label.textWrappingMode == TextWrappingModes.NoWrap ? Mathf.Infinity : size.x;
-                var preferred = label.GetPreferredValues(label.text, width, Mathf.Infinity);
-                if (preferred.x > size.x + 0.1f || preferred.y > size.y + 0.1f)
-                    throw new InvalidOperationException($"'{label.name}' requires {preferred} for text '{label.text}' but has {size}.");
-            }
+                CheckLabel(label);
+        }
+
+        static void CheckLabel(TextMeshProUGUI label)
+        {
+            if (label.font == null || label.fontSharedMaterial == null)
+                throw new InvalidOperationException($"'{label.name}' requires a TMP font and material.");
+            if (string.IsNullOrEmpty(label.text))
+                return;
+            if (!label.font.HasCharacters(label.text.Replace("\n", ""), out uint[] missing, false, false))
+                throw new InvalidOperationException($"'{label.name}' TMP font does not have imported glyphs {string.Join(", ", missing.Select(glyph => $"U+{glyph:X4}"))}.");
+            var size = label.rectTransform.rect.size;
+            var width = label.textWrappingMode == TextWrappingModes.NoWrap ? Mathf.Infinity : size.x;
+            var preferred = label.GetPreferredValues(label.text, width, Mathf.Infinity);
+            if (preferred.x > size.x + 0.1f || preferred.y > size.y + 0.1f)
+                throw new InvalidOperationException($"'{label.name}' requires {preferred} for text '{label.text}' but has {size}.");
         }
     }
 }

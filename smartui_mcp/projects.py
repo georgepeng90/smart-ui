@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from uuid import uuid4
 
 from PIL import Image
@@ -199,6 +199,26 @@ class ProjectStore:
 
         return self._update(project_root, expected_revision, change)
 
+    def import_reference(self, project_root, expected_revision, reference_id, source_path):
+        from .references import stage_reference
+
+        root = self._root(project_root)
+        with self._lock(root):
+            state, revision = self._read(root)
+            self._revision(root, expected_revision, revision)
+            self._check_id_collision(state["references"], reference_id, "reference_id")
+            if reference_id in state["references"]:
+                raise ProjectError(f"参考标识已存在：{reference_id}")
+            with stage_reference(project_root, reference_id, source_path, allow_identical=True) as (ref, staged):
+                archived = Path(ref["source"])
+                state["references"][reference_id] = ref
+
+                def check_archive():
+                    if archived.exists() and _sha(archived.read_bytes()) != ref["sha256"]:
+                        raise ProjectError(f"参考图已被修改，不能覆盖：{archived}")
+
+                return self._write(root, state, {archived: staged.read_bytes()}, before_publish=check_archive)
+
     def add_reference(self, project_root: str, expected_revision: str, reference: dict) -> dict:
         def change(state):
             if not isinstance(reference, dict):
@@ -296,6 +316,55 @@ class ProjectStore:
             style.update(description=description, rules=deepcopy(rules), parameters=deepcopy(parameters),
                          reference_ids=deepcopy(reference_ids), user_confirmation=None)
         return self._update(project_root, expected_revision, change)
+
+    def repair_typography(self, project_root, expected_revision=None):
+        """只接受已通过完整引用校验的磁盘规范。第二次调用须匹配首次预览的项目版本。"""
+        from .page_layouts import iter_layout_nodes, iter_page_preview_nodes
+        from .typography import resolve_style, validate_font, validate_typography
+        from .unity import UnityStore
+
+        root = self._root(project_root)
+        with self._lock(root):
+            snapshot = UnityStore(self)._read(root, review_typography=True)
+            state = snapshot.source
+            layout = snapshot.layout
+            index = json.loads(layout.project_file.read_bytes())
+            if not state["typography"]:
+                raise ProjectError("项目尚未登记文字规范")
+            current = validate_typography(state["typography"], root, state["references"])
+            for key, page in state["layouts"].items():
+                for node in iter_page_preview_nodes(state, page["definition"]["nodes"]):
+                    if node["kind"] == "text":
+                        style = resolve_style(current, node["text_style_id"])
+                        validate_font(style["font_path"], style["font_sha256"], text=node["text"], label=key)
+            used = set()
+            for recipe in state["unity_controls"].values():
+                used.update(n["text_style_id"] for n in iter_layout_nodes(recipe["nodes"]) if n["kind"] == "text")
+            for record in snapshot.registry["controls"].values():
+                used.update(record["definition"]["text_style_ids"])
+            if missing := used - current["styles"].keys():
+                raise ProjectError(f"Unity 控件缺少文字样式 {sorted(missing)}")
+            path = layout.persistent("typography.json")
+            digest = spec_sha256(json.loads(path.read_bytes()))
+            if digest != spec_sha256(map_state_paths(state, layout.relative)["typography"]):
+                raise ProjectError("核对期间文字规范已变化，请重新检查")
+            report = {"recorded_sha256": index["typography_sha256"], "actual_sha256": digest,
+                      "styles": sorted(current["styles"]), "revision": snapshot.source_revision, "repaired": False}
+            if expected_revision is None or digest == index["typography_sha256"]:
+                return report
+            self._revision(root, expected_revision, snapshot.source_revision)
+
+            def unchanged():
+                if (spec_sha256(json.loads(path.read_bytes())) != digest or
+                        json.loads(layout.project_file.read_bytes()) != index):
+                    raise ProjectError("核对期间项目已变化，请重新检查")
+
+            for name, file in layout.documents.items():
+                if not file.is_file() or _sha(file.read_bytes()) != state["document_hashes"][name]:
+                    raise ProjectError(f"受管文档已变化，先核对 {file}")
+            state["typography"] = current
+            updated = self._write(root, state, before_publish=unchanged)
+            return {**report, "revision": updated["revision"], "repaired": True}
 
     def update_typography(self, project_root: str, expected_revision: str, typography: dict) -> dict:
         """保存当前文字规范，拒绝悬空引用；只使使用变化样式的页面构建过期。"""
@@ -1135,7 +1204,7 @@ class ProjectStore:
         snapshot = UnityStore(self)._read(root, require_catalog=False)
         return snapshot.source, snapshot.source_revision
 
-    def _read_source(self, layout):
+    def _read_source(self, layout, *, review_typography=False):
         root = layout.root
         try:
             state = json.loads(layout.project_file.read_bytes())
@@ -1167,8 +1236,8 @@ class ProjectStore:
                     raise ProjectError(f"typography 路径必须为 {expected}")
                 state["typography"] = json.loads(typography_path.read_bytes())
             expected_typography_sha = spec_sha256(state["typography"]) if state["typography"] is not None else None
-            if state["typography_sha256"] != expected_typography_sha:
-                raise ProjectError(f"文字规范摘要不一致：{typography_path}；请通过文字规范工具更新")
+            if state["typography_sha256"] != expected_typography_sha and not review_typography:
+                raise ProjectError(f"文字规范摘要不一致：{typography_path}；请使用 project_repair_typography 核对磁盘规范")
             if set(state["document_hashes"]) != set(layout.documents):
                 raise ProjectError("项目索引中的受管文档登记不完整")
             self._references(state, state["style"]["reference_ids"], "style.reference_ids")
@@ -1436,7 +1505,6 @@ class ProjectStore:
         root = layout.root
         persistent = root / layout.data_root
         migration_backups = root / SCHEMA_MIGRATION_BACKUPS
-        temporary = root / ".smartui/temp"
         pending = {}
         try:
             for destination, content in files.items():
@@ -1454,9 +1522,12 @@ class ProjectStore:
                     pending[destination] = content
             if not pending:
                 return
-            layout._check_managed_path(temporary)
-            temporary.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=temporary) as transaction:
+            recovery = root / ".smartui/recovery"
+            layout._check_managed_path(recovery)
+            recovery.mkdir(parents=True, exist_ok=True)
+            transaction = Path(mkdtemp(prefix="publish-", dir=recovery))
+            keep_backup = False
+            try:
                 staged = {}
                 for index, (destination, content) in enumerate(pending.items()):
                     prepared = Path(transaction) / f"{index}.new"
@@ -1473,6 +1544,9 @@ class ProjectStore:
                 # 外部编辑器不使用项目锁。临时文件全部就绪后，核对本次交付允许替换的目标。
                 if before_publish is not None:
                     before_publish()
+                manifest = {destination.relative_to(root).as_posix(): backup.name if backup else None
+                            for destination, (_, backup) in staged.items()}
+                (transaction / "restore.json").write_text(_json(manifest), encoding="utf-8")
                 published = []
                 directories = []
                 try:
@@ -1495,7 +1569,10 @@ class ProjectStore:
                             if backup is None:
                                 target.unlink()
                             else:
-                                os.replace(backup, target)
+                                # Keep every original available if another file cannot be restored.
+                                restore = backup.with_suffix(".restore")
+                                shutil.copyfile(backup, restore)
+                                os.replace(restore, target)
                         except OSError as recovery_error:
                             failures.append(f"{target}：{recovery_error}")
                     for directory in reversed(directories):
@@ -1504,8 +1581,12 @@ class ProjectStore:
                         except OSError as recovery_error:
                             failures.append(f"{directory}：{recovery_error}")
                     if failures:
+                        keep_backup = True
                         details = "；".join(failures)
-                        raise ProjectError(f"项目文件写入失败：{destination}；{error}。恢复失败：{details}") from error
+                        raise ProjectError(f"项目文件写入失败：{destination}；{error}。恢复失败：{details}。保留备份和恢复清单：{transaction}") from error
                     raise ProjectError(f"项目文件写入失败：{destination}；{error}。已恢复先前状态") from error
+            finally:
+                if not keep_backup:
+                    shutil.rmtree(transaction)
         except (OSError, ValueError) as error:
             raise ProjectError(f"项目文件写入失败：{error}") from error

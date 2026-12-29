@@ -238,3 +238,23 @@ def test_mcp_updates_three_paints_and_builds_role_references(typed_project):
                 assert current["page_status"]["screen"]["matches_bindings"]
 
     asyncio.run(run())
+
+
+def test_repair_typography_requires_matching_review_and_revalidates(typed_project):
+    store, context = typed_project
+    root = context["project_root"]
+    path = Path(root) / "smart-ui/typography.json"
+    changed = json.loads(path.read_bytes())
+    changed["styles"]["body"]["fill"]["color"] = "#112233"
+    path.write_text(json.dumps(changed), encoding="utf-8")
+    before = persistent_bytes(Path(root))
+    review = store.repair_typography(root)
+    assert review["recorded_sha256"] != review["actual_sha256"]
+    assert not review["repaired"] and before == persistent_bytes(Path(root))
+    changed["styles"]["body"]["fill"]["color"] = "#113355"
+    path.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(ProjectError, match="revision"):
+        store.repair_typography(root, review["revision"])
+    review = store.repair_typography(root)
+    assert store.repair_typography(root, review["revision"])["repaired"]
+    assert store.context(root)["data"]["typography"]["styles"]["body"]["fill"]["color"] == "#113355"

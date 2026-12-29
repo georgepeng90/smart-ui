@@ -15,6 +15,7 @@ SmartUI PhotoCraft v0.29.0 管理参考、风格规则、文字规范、Python �
 | 登记并查看参考 | `project_add_reference`、`project_inspect_reference` | 保存原图并按需预览、裁切及取样 |
 | 保存风格 | `project_update_style` | 保存说明、规则、项目共用参数和参考引用 |
 | 保存文字规范 | `project_update_typography` | 保存基准字号和完整角色样式，返回使用位置及页面构建状态 |
+| 核对文字规范摘要 | `project_repair_typography` | 预览磁盘规范和索引的差异，确认后更新登记 |
 | 保存并读取程序 | `project_save_program`、`project_get_program` | 按程序 ID 保存和读取当前 Python 源码 |
 | 定义、预检及绘制组件 | `project_define_component`、`project_plan_component`、`project_draw_component` | 定义完整规格，按需预检，以全量或指定节点范围绘制 |
 | 参考对照 | `project_compare_component`、`project_get_comparison` | 对照当前组件预览与参考区域，保存及读取对照 |
@@ -74,7 +75,15 @@ Unity 构建根目录由 `project_configure_unity_build` 的 `output_root` 指�
 
 项目写入时在 `smart-ui/.gitattributes` 确保 `* -text` 生效，避免 Git 转换换行后导致文件摘要不匹配。
 
-创建项目时，工具在业务工程根目录的 `.gitignore` 添加 `/.smartui/`。停止工具后可清理本机数据，清理前请另存仍需保留的迁移备份。读取项目、继续修改组件、导出和构建页面依赖的是提交的资料以及正常安装的运行环境。项目锁只协调同一工程目录，revision 用来拒绝过期写入。各自检出的分支仍通过 Git 协商合并，工具不会自动合并 JSON 冲突或 PhotoCraft 文件。
+创建项目时，工具在业务工程根目录的 `.gitignore` 添加 `/.smartui/`。停止工具后可清理本机数据，清理前先处理 `.smartui/recovery/` 下未完成的恢复，并另存仍需保留的迁移备份。读取项目、继续修改组件、导出和构建页面依赖的是提交的资料以及正常安装的运行环境。项目锁只协调同一工程目录，revision 用来拒绝过期写入。各自检出的分支仍通过 Git 协商合并，工具不会自动合并 JSON 冲突或 PhotoCraft 文件。
+
+## 写入失败与文字规范修复
+
+`project_add_reference` 将参考原图和索引一起发布。写入失败并成功回滚后可重试原 ID。若同名归档存在且没有登记，只有原图摘要相同才允许沿用。存在不同内容时先核对来源，工具不会覆盖。
+
+若 `smart-ui/typography.json` 的摘要与索引不符，先调用 `project_repair_typography(project_root)`。核对 `recorded_sha256`、`actual_sha256`、样式列表和磁盘文件。确认要采用磁盘规范后，将本次返回的 `revision` 作为 `expected_revision` 再调用同一工具。校验字体或样式引用失败时先修正源文件，不能仅改摘要。正常编辑仍用 `project_update_typography`。
+
+项目文件发布后若恢复失败，错误会给出 `.smartui/recovery/publish-…/` 目录。按其中的 `restore.json` 核对每个项目相对路径及对应的旧文件。`null` 表示写入前该文件不存在。恢复前保留现场，确认项目能重新打开后再清理备份。
 
 ## 参考区域与规则依据
 

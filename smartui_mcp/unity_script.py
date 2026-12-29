@@ -10,6 +10,7 @@ SOURCE_FILES = (
     "BuildContract.cs",
     "BuildFiles.cs",
     "BuildResources.cs",
+    "BuildRollback.cs",
     "ManagedProperties.cs",
     "PrefabAssets.cs",
     "PrefabBuild.cs",

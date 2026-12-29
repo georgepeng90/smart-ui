@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, Stri
 from .client import PhotoCraftClient
 from .photocraft import editable_parts, read_document
 from .projects import ProjectStore, ProjectError
-from .references import register_reference, inspect_reference
+from .references import inspect_reference
 from .pipeline import draw_component, plan_component
 
 
@@ -278,14 +278,8 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
 
         原输入保持只读；归档使用 reference_id/原文件名，不覆盖已有文件。查看参考时生成预览。
         """
-        current = await asyncio.to_thread(projects.context, project_root)
-        if current["revision"] != expected_revision:
-            raise ProjectError("项目版本已变化，请重新读取 project_context")
-        projects._check_id_collision(current["data"]["references"], reference_id, "reference_id")
-        if reference_id in current["data"]["references"]:
-            raise ProjectError("参考标识已存在：" + reference_id)
-        reference = await asyncio.to_thread(register_reference, project_root, reference_id, source_path)
-        return _project_summary(await asyncio.to_thread(projects.add_reference, project_root, expected_revision, reference))
+        return _project_summary(await asyncio.to_thread(
+            projects.import_reference, project_root, expected_revision, reference_id, source_path))
 
     @server.tool(structured_output=False)
     async def project_inspect_reference(project_root: str, reference_id: str, region: list[int] | None = None,
@@ -309,6 +303,11 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         """更新风格。规则和参考变化只提示 style_review，共用参数变化需用 project_draw_component 核对计划。"""
         return _project_summary(await asyncio.to_thread(projects.update_style, project_root, expected_revision,
                                                         description, rules, parameters, reference_ids))
+
+    @server.tool()
+    async def project_repair_typography(project_root: str, expected_revision: StrictStr | None = None) -> Any:
+        """核对磁盘文字规范和引用。先省略版本预览摘要，确认采用磁盘文件后再传入返回的 revision 修复索引。"""
+        return await asyncio.to_thread(projects.repair_typography, project_root, expected_revision)
 
     @server.tool()
     async def project_update_typography(project_root: str, expected_revision: str,
@@ -669,6 +668,12 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
     async def project_execute_unity_build(project_root: str, request_id: StrictStr) -> Any:
         """通过 Unity CLI 单次执行已准备请求，核对实际资源并登记；不自动重试或启动另一个工程副本。"""
         return await asyncio.to_thread(unity_builds.execute, project_root, request_id)
+
+    @server.tool()
+    async def project_recover_unity_build(project_root: str, request_id: StrictStr,
+                                          confirm_stopped: StrictBool = False) -> Any:
+        """默认只核对中断请求。确认 Editor 已停止本次执行并且产物未变化后传 confirm_stopped=true 关闭请求。"""
+        return await asyncio.to_thread(unity_builds.recover, project_root, request_id, confirm_stopped=confirm_stopped)
 
     @server.tool()
     async def project_reconcile_unity_build(project_root: str, request_id: StrictStr) -> Any:

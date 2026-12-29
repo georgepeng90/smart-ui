@@ -49,12 +49,20 @@ namespace SmartUI.UGUI.Editor
                 return Receipt(previous.Status);
             }
 
+            // A cancelled operation reserves this same path. Never replay a delayed apply.
+            using var claim = request.Operation == "apply" ? new FileStream(
+                BuildFiles.RelativePath($"{dataRoot}/unity/operations/{id}/apply.claim"),
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None) : null;
             var result = new BuildResult
             {
                 SchemaVersion = SchemaVersion, RequestId = id, RequestSha256 = requestSha, Status = "success"
             };
-            new BuildExecution(request).Run(result);
+            var rollback = new BuildRollback(request.RequestId, result);
+            new BuildExecution(request).Run(result, rollback);
             BuildFiles.Write(fullResult, result);
+            rollback.Discard();
             return Receipt(result.Status);
 
             object Receipt(string status) => new { request_id = id, result_path = resultPath, status };
@@ -74,7 +82,7 @@ namespace SmartUI.UGUI.Editor
             resources = new BuildResources(request);
         }
 
-        internal void Run(BuildResult result)
+        internal void Run(BuildResult result, BuildRollback rollback)
         {
             result.Targets = (request.Targets ?? Array.Empty<Target>()).Select(target => new TargetResult
             {
@@ -82,38 +90,69 @@ namespace SmartUI.UGUI.Editor
             }).ToArray();
             try
             {
-                ValidateRequest();
-                resources.ValidateImages(IsVerify || request.AdoptMatching);
+                var conflicts = new List<string>();
+                ValidateRequest(result, conflicts);
+                foreach (var pair in request.Assets)
+                {
+                    try
+                    {
+                        resources.ValidateImage(pair, IsVerify || request.AdoptMatching);
+                    }
+                    catch (Exception error)
+                    {
+                        conflicts.Add($"Image {pair.Key} {error.Message}");
+                    }
+                }
                 foreach (var id in request.Fonts.Keys)
-                    resources.Font(id);
+                {
+                    try
+                    {
+                        resources.Font(id);
+                    }
+                    catch (Exception error)
+                    {
+                        conflicts.Add($"Font {id} {error.Message}");
+                    }
+                }
                 var states = new TargetState[request.Targets.Length];
                 var actions = new string[request.Targets.Length];
                 for (int i = 0; i < request.Targets.Length; i++)
                 {
                     var item = result.Targets[i];
+                    if (item.Status != null)
+                        continue;
                     try
                     {
-                        (states[i], actions[i]) = Preflight(request.Targets[i], item);
+                        var target = request.Targets[i];
+                        (states[i], actions[i]) = Preflight(target, item);
+                        PrefabGraph.CheckDeclaredText(target, resources);
                         if (IsPlan)
                             item.Status = actions[i];
                     }
                     catch (Exception error)
                     {
                         Fail(item, error.Message);
-                        throw;
+                        conflicts.Add($"{item.Id} {error.Message}");
                     }
                 }
+                if (conflicts.Count != 0)
+                    throw new InvalidOperationException(string.Join("\n", conflicts));
                 if (IsPlan)
                     return;
 
                 if (!IsVerify && !request.AdoptMatching)
-                    resources.ImportImages();
+                    resources.ImportImages(rollback);
                 for (int i = 0; i < request.Targets.Length; i++)
                 {
                     var item = result.Targets[i];
                     try
                     {
-                        ExecuteTarget(request.Targets[i], states[i], actions[i], item);
+                        ExecuteTarget(
+                            request.Targets[i],
+                            states[i],
+                            actions[i],
+                            item,
+                            rollback);
                     }
                     catch (Exception error)
                     {
@@ -126,8 +165,19 @@ namespace SmartUI.UGUI.Editor
             {
                 result.Status = "failed";
                 result.Error = error.Message;
-                foreach (var item in result.Targets.Where(item => item.Status == null))
-                    Fail(item, $"Target was not executed. {error.Message}");
+                rollback.Restore();
+                foreach (var item in result.Targets)
+                {
+                    if (item.Status == null)
+                    {
+                        item.Status = "skipped";
+                        item.Error = "Not executed because the batch failed.";
+                    }
+                    else if (!IsPlan && !IsVerify && item.Status != "failed")
+                        item.Status = result.RecoveryRequired ? "recovery_required" : "rolled_back";
+                    if (result.TouchedAssets.Contains(item.Path))
+                        UpdateFileResult(item);
+                }
             }
         }
 
@@ -152,7 +202,7 @@ namespace SmartUI.UGUI.Editor
             }
         }
 
-        void ValidateRequest()
+        void ValidateRequest(BuildResult result, List<string> conflicts)
         {
             if (!(request.Operation is "plan" or "apply" or "verify") || request.Targets == null ||
                 request.Targets.Length == 0 || request.Assets == null || request.Fonts == null || request.Controls == null)
@@ -198,7 +248,7 @@ namespace SmartUI.UGUI.Editor
                 }
             }
 
-            var targetControls = request.Targets.Where(target => target.Kind != "page").Select(target => target.Id).ToHashSet();
+            var targetControls = request.Targets.Where(target => target != null && target.Kind != "page").Select(target => target.Id).ToHashSet();
             var requiredParameters = new Dictionary<string, List<string>>();
             foreach (var pair in request.Controls)
             {
@@ -218,7 +268,21 @@ namespace SmartUI.UGUI.Editor
                     throw new InvalidOperationException($"'{pair.Key}' has no registered Prefab GUID.");
             }
             var built = new HashSet<string>();
-            foreach (var target in request.Targets)
+            for (int i = 0; i < request.Targets.Length; i++)
+            {
+                var item = result.Targets[i];
+                try
+                {
+                    ValidateTarget(request.Targets[i]);
+                }
+                catch (Exception error)
+                {
+                    Fail(item, error.Message);
+                    conflicts.Add($"{item.Id} {error.Message}");
+                }
+            }
+
+            void ValidateTarget(Target target)
             {
                 BuildFiles.RequireId(target.Id, "target");
                 PrefabAssets.RequireAssetPath(target.Path, true);
@@ -496,10 +560,17 @@ namespace SmartUI.UGUI.Editor
                 throw new InvalidOperationException($"'{target.Id}' changed its hierarchy, control source, Button target or public slots. It needs a separate migration.");
         }
 
-        void ExecuteTarget(Target target, TargetState previous, string action, TargetResult result)
+        void ExecuteTarget(
+            Target target,
+            TargetState previous,
+            string action,
+            TargetResult result,
+            BuildRollback rollback)
         {
             var statePath = BuildFiles.StatePath(request.DataRoot, target.Kind, target.Id);
             bool write = false;
+            if (!IsVerify && action != "keep")
+                rollback.Capture(target.Path, statePath);
             if (!IsVerify && (action == "create" || action == "update"))
                 write = Save(target, previous, statePath);
             UpdateFileResult(result);

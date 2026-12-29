@@ -22,7 +22,7 @@ PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4
 TOOL_NAMES = {
     "photocraft_status", "photocraft_inspect_document", "photocraft_preview",
     "project_create", "project_context", "project_add_reference", "project_inspect_reference",
-    "project_update_style", "project_update_typography", "project_update_ui_settings",
+    "project_update_style", "project_update_typography", "project_repair_typography", "project_update_ui_settings",
     "project_check_delivery", "project_check_localization", "project_compare_unity_screenshot",
     "project_set_public_images", "project_search_reusable", "project_inspect_control", "project_find_repetitions",
     "project_extract_control", "project_replace_with_control",
@@ -40,7 +40,7 @@ TOOL_NAMES = {
     "project_register_unity_prefab", "project_prepare_unity_handoff",
     "project_unity_build_context", "project_configure_unity_build", "project_define_unity_recipe",
     "project_set_unity_bindings", "project_prepare_unity_build", "project_execute_unity_build",
-    "project_reconcile_unity_build",
+    "project_reconcile_unity_build", "project_recover_unity_build",
 }
 
 CUSTOM_PROGRAM = '''def build(parameters, spec, component_id):

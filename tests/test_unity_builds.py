@@ -592,8 +592,8 @@ def test_reconcile_checks_the_selected_page_bindings_and_can_resume(builder_proj
     cli.callback = plan
     with pytest.raises(ProjectError, match="绑定"):
         builder.execute(root, prepared["request_id"])
-    with pytest.raises(ProjectError, match="尚未核对"):
-        prepare(builder, root, ["button"])
+    # The stale plan can still be reconciled, but did not touch the project.
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
     bind("menu.start")
     assert builder.reconcile(root, prepared["request_id"])["status"] == "completed"
     assert len(cli.calls) == 2
@@ -1264,3 +1264,75 @@ def test_font_asset_bytes_affect_control_direct_signature_without_rewriting_page
     page_after = prepare(builder, root, [], ["screen"], "plan")["request"]["targets"][0]
     assert page_before["direct_sha256"] == page_after["direct_sha256"]
     assert page_before["dependency_sha256"] != page_after["dependency_sha256"]
+
+
+@pytest.mark.parametrize("operation", ["plan", "verify"])
+def test_readonly_timeout_never_blocks_another_build(builder_project, operation):
+    root, _, builder, cli = builder_project
+    define_image(builder, root, "button")
+    prepared = prepare(builder, root, ["button"], operation=operation)
+
+    def timeout(_, path):
+        raise UnityCliError("timeout", indeterminate=True)
+
+    cli.callback = timeout
+    assert builder.execute(root, prepared["request_id"])["status"] == "failed"
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
+
+
+def test_close_interrupted_apply_checks_files_baselines_and_pending_without_replay(builder_project):
+    root, _, builder, cli = builder_project
+    define_image(builder, root, "button")
+    prepared = prepare(builder, root, ["button"])
+    key = prepared["request_id"]
+    assert builder.execute(root, key)["status"] == "indeterminate"
+    assert not builder.recover(root, key)["closed"]
+    target = prepared["request"]["targets"][0]
+    baseline = Path(root) / f"smart-ui/unity/import-state/{target['kind']}/{target['id']}.json"
+    for path in (Path(root) / target["path"], Path(root) / (target["path"] + ".meta"),
+                 baseline, Path(str(baseline) + ".pending")):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(b"partial")
+        assert builder.recover(root, key)["differences"][0]["path"] == path.relative_to(root).as_posix()
+        with pytest.raises(ProjectError, match="不能关闭"):
+            builder.recover(root, key, confirm_stopped=True)
+        path.unlink()
+    assert builder.recover(root, key, confirm_stopped=True)["closed"]
+    assert Path(prepared["request_path"]).with_name("apply.claim").exists()
+    assert builder.reconcile(root, key)["status"] == "failed"
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
+    assert len(cli.calls) == 1
+
+
+def test_failed_unwritten_apply_records_only_receipt_without_rechecking_changed_inputs(builder_project, monkeypatch):
+    root, _, builder, cli = builder_project
+    define_image(builder, root, "button")
+    prepared = prepare(builder, root, ["button"])
+    check = builder._current_inputs
+
+    def before_only(*args, executed):
+        assert not executed, "A completely rolled-back build has nothing to register"
+        return check(*args, executed=False)
+
+    monkeypatch.setattr(builder, "_current_inputs", before_only)
+    cli.callback = lambda _, path: write_result(path, prepared_result(path, ["failed"], overall="failed"))
+    assert builder.execute(root, prepared["request_id"])["status"] == "failed"
+    assert prepare(builder, root, ["button"])["status"] == "prepared"
+
+
+def test_failed_receipt_cannot_hide_leftover_changes(builder_project):
+    root, _, builder, cli = builder_project
+    define_image(builder, root, "button")
+    prepared = prepare(builder, root, ["button"])
+
+    def failed(_, path):
+        target = Path(root) / prepared["request"]["targets"][0]["path"]
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(b"not restored")
+        write_result(path, prepared_result(path, ["rolled_back"], overall="failed"))
+
+    cli.callback = failed
+    with pytest.raises(ProjectError, match="产物与请求前不一致"):
+        builder.execute(root, prepared["request_id"])
+    with pytest.raises(ProjectError, match="不能关闭"):
+        builder.recover(root, prepared["request_id"], confirm_stopped=True)

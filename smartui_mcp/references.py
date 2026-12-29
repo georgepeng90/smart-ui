@@ -88,7 +88,8 @@ def _temporary_directory(root: Path) -> Path:
     return directory
 
 
-def register_reference(project_root: str, reference_id: str, source_path: str) -> dict:
+@contextmanager
+def stage_reference(project_root: str, reference_id: str, source_path: str, *, allow_identical=False):
     """登记工程内外的参考图，按原始字节复制到项目受管目录。"""
     root = _absolute_path(project_root, "project_root")
     if not root.is_dir():
@@ -99,7 +100,7 @@ def register_reference(project_root: str, reference_id: str, source_path: str) -
     destination = layout.persistent(f"references/{identifier}")
     archived = destination / source.name
     layout._check_managed_path(archived)
-    if destination.exists():
+    if destination.exists() and not allow_identical:
         raise ValueError(f"参考图目录已存在，不能覆盖：{destination}")
     with TemporaryDirectory(dir=_temporary_directory(root)) as temp:
         staging = Path(temp) / "reference"
@@ -122,9 +123,17 @@ def register_reference(project_root: str, reference_id: str, source_path: str) -
                     "srgb": image.info.get("srgb"),
                 },
             }
+        if destination.exists() and (not archived.is_file() or _sha256(archived) != digest):
+            raise ValueError(f"参考图目录已存在且内容不同，不能覆盖：{destination}")
+        yield result, snapshot
+
+
+def register_reference(project_root: str, reference_id: str, source_path: str) -> dict:
+    with stage_reference(project_root, reference_id, source_path) as (result, snapshot):
+        destination = Path(result["source"]).parent
         destination.parent.mkdir(parents=True, exist_ok=True)
-        staging.rename(destination)
-    return result
+        snapshot.parent.rename(destination)
+        return result
 
 
 def _size(value: list[int], label: str) -> list[int]:

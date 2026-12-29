@@ -113,12 +113,12 @@ class UnityStore:
     def __init__(self, projects=None):
         self.projects = projects if projects is not None else ProjectStore()
 
-    def _read(self, root, *, require_catalog=True):
+    def _read(self, root, *, require_catalog=True, review_typography=False):
         from .unity_builds import read_construction
         from .unity_recipes import resolve_recipes
 
         layout = ProjectLayout(root)
-        source, source_revision = self.projects._read_source(layout)
+        source, source_revision = self.projects._read_source(layout, review_typography=review_typography)
         construction, revision = read_construction(root, layout=layout)
         recipes = construction["recipes"]
         snapshot = UnitySnapshot(layout, source, source_revision, construction, revision)

@@ -34,6 +34,12 @@ namespace SmartUI.UGUI.Editor.Tests
                 tests.ResizesNestedControlsWithinTheirPublicLayout,
                 tests.PreflightsVariantResizeAgainstItsCurrentBase,
                 tests.ReportsManagedPrefabChangesBeforeApplyingAnyTarget,
+                tests.RejectsDelayedApplyAfterCancellation,
+                tests.KeepsBackupsIfRestoringAnImportStateFails,
+                tests.ReportsIndependentConflictsWithoutWriting,
+                tests.ChecksTextBeforeImport,
+                tests.RestoresReplacedSpriteAndExistingPrefab,
+                tests.RestoresImportedSpritesAndCreatedPrefabAfterLateFailure,
                 tests.RejectsReadOnlySpriteMetaBeforeAnImporterSettingsUpdate,
                 tests.ImportsReadOnlyExportAndUpdatesItsManagedSprite,
                 tests.ReusesRegisteredExportAndPreservesItsSpriteIdentity,
@@ -79,8 +85,8 @@ namespace SmartUI.UGUI.Editor.Tests
 
         void TearDown()
         {
-            foreach (var directory in new[] { fixtureAssets, output + "/Controls/" + id,
-                output + "/Pages/" + id, output + "/Sprites/" + id })
+            foreach (var directory in new[] { fixtureAssets, output + "/Pages/" + id,
+                output + "/Controls/" + id, output + "/Sprites/" + id })
                 if (AssetDatabase.IsValidFolder(directory))
                     Assert.That(AssetDatabase.DeleteAsset(directory), Is.True);
             foreach (var directory in operationDirectories.Append(fixtureDirectory))
@@ -478,6 +484,195 @@ namespace SmartUI.UGUI.Editor.Tests
             var result = Run("apply", true, true, false);
             Assert.That(result.Targets[2].Error, Does.Contain("first/rect"));
             Assert.That(BuildFiles.Snapshot(TargetPath("base")).Sha256, Is.EqualTo(initial.Targets[0].Sha256));
+        }
+
+        void ChecksTextBeforeImport()
+        {
+            var font = TMPro.TMP_Settings.defaultFontAsset;
+            var path = AssetDatabase.GetAssetPath(font);
+            var guid = AssetDatabase.AssetPathToGUID(path);
+            var bytes = BuildFiles.Snapshot(path);
+            void Configure(BuildRequest request)
+            {
+                request.Fonts["title"] = new TextStyle
+                {
+                    FontAssetPath = path, MaterialPath = path, FontAssetGuid = guid, MaterialGuid = guid,
+                    FontAssetSha256 = bytes.Sha256, MaterialSha256 = bytes.Sha256,
+                    FontAssetMetaSha256 = bytes.MetaSha256, MaterialMetaSha256 = bytes.MetaSha256,
+                    FontSize = 24, LineHeight = 26, Fill = new Paint { Color = "#FFFFFF", Opacity = 1 }
+                };
+                var page = request.Targets[2];
+                page.Nodes = page.Nodes.Append(new Node
+                {
+                    Id = "too_narrow", Kind = "text", Text = "overflow", TextStyleId = "title",
+                    Width = 2, Height = 10, Align = "left", Wrap = false, Overflow = "error"
+                }).ToArray();
+            }
+
+            var failed = Run(
+                "apply",
+                false,
+                true,
+                success: false,
+                configure: Configure);
+            Assert.That(failed.Error, Does.Contain("too_narrow"), failed.Error);
+            Assert.That(failed.Error, Does.Contain("requires"), failed.Error);
+            Assert.That(failed.TouchedAssets, Is.Empty);
+            Assert.That(File.Exists(BuildFiles.RelativePath(SpritePath("normal"))), Is.False);
+        }
+
+        void RestoresReplacedSpriteAndExistingPrefab()
+        {
+            Run(
+                "apply",
+                false,
+                true,
+                configure: request =>
+                {
+                    request.Targets = new[] { request.Targets[0] };
+                    request.Controls.Remove(id + ".variant");
+                });
+            var sprite = SpritePath("normal");
+            var prefab = TargetPath("base");
+            var before = BuildFiles.Snapshot(sprite);
+            var target = BuildFiles.Snapshot(prefab);
+            var state = BuildFiles.StatePath(
+                dataRoot,
+                "sprites",
+                id + ".normal");
+            var previous = PrefabAssets.FileHash(state);
+            WritePng("normal", Color.red);
+            var failed = Run(
+                "apply",
+                true,
+                true,
+                success: false,
+                changedSource: true,
+                configure: request => request.Targets[1].Overrides[0].NodeId = "missing");
+            Assert.That(failed.RestoredAssets, Does.Contain(sprite), failed.Error);
+            Assert.That(failed.RestoredAssets, Does.Contain(prefab), failed.Error);
+            Assert.That(failed.RecoveryRequired, Is.False, failed.Error);
+            Assert.That(PrefabAssets.FileHash(state), Is.EqualTo(previous));
+            Assert.That(File.Exists(state + ".pending"), Is.False);
+            BuildFiles.RequireSnapshot(
+                sprite,
+                BuildFiles.Snapshot(sprite),
+                before);
+            BuildFiles.RequireSnapshot(
+                prefab,
+                BuildFiles.Snapshot(prefab),
+                target);
+        }
+
+        void RejectsDelayedApplyAfterCancellation()
+        {
+            Assert.Throws<IOException>(() => Run(
+                "apply",
+                false,
+                true,
+                configure: request =>
+                {
+                    string claim = BuildFiles.RelativePath($"{dataRoot}/unity/operations/{request.RequestId}/apply.claim");
+                    Directory.CreateDirectory(Path.GetDirectoryName(claim));
+                    File.WriteAllBytes(claim, Array.Empty<byte>());
+                }));
+            Assert.That(File.Exists(BuildFiles.RelativePath(SpritePath("normal"))), Is.False);
+            Assert.That(File.Exists(BuildFiles.RelativePath(TargetPath("base"))), Is.False);
+        }
+
+        void KeepsBackupsIfRestoringAnImportStateFails()
+        {
+            Run(
+                "apply",
+                false,
+                true);
+            string requestId = Guid.NewGuid().ToString("N");
+            string recovery = ".smartui/recovery/unity-" + requestId;
+            operationDirectories.Add(recovery);
+            string state = BuildFiles.StatePath(
+                dataRoot,
+                "sprites",
+                id + ".normal");
+            string original = PrefabAssets.FileHash(state);
+            var result = new BuildResult();
+            var rollback = new BuildRollback(requestId, result);
+            rollback.Capture(SpritePath("normal"), state);
+            File.WriteAllText(state, "incomplete");
+            using (File.Open(
+                state,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None))
+            {
+                rollback.Restore();
+            }
+            rollback.Discard();
+            Assert.That(result.RecoveryRequired, Is.True);
+            Assert.That(result.RecoveryPath, Is.EqualTo(BuildFiles.RelativePath(recovery)));
+            var manifest = BuildFiles.Read<Dictionary<string, string>>(Path.Combine(result.RecoveryPath, "restore.json"));
+            string key = Path.GetRelativePath(PrefabAssets.ProjectPath, state).Replace('\\', '/');
+            Assert.That(PrefabAssets.FileHash(Path.Combine(result.RecoveryPath, manifest[key])), Is.EqualTo(original));
+        }
+
+        void ReportsIndependentConflictsWithoutWriting()
+        {
+            void Configure(BuildRequest request)
+            {
+                request.Targets[0].Expected.PrefabSha256 = new string('a', 64);
+                request.Targets[2].Expected.MetaSha256 = new string('b', 64);
+            }
+
+            var plan = Run(
+                "plan",
+                false,
+                true,
+                success: false,
+                configure: Configure);
+            Assert.That(plan.Targets.Select(t => t.Status), Is.EqualTo(new[] { "conflict", "create", "conflict" }));
+            var apply = Run(
+                "apply",
+                false,
+                true,
+                success: false,
+                configure: Configure);
+            Assert.That(apply.Targets.Select(t => t.Status), Is.EqualTo(new[] { "failed", "skipped", "failed" }));
+            Assert.That(apply.TouchedAssets, Is.Empty);
+            Assert.That(File.Exists(BuildFiles.RelativePath(SpritePath("normal"))), Is.False);
+            var invalid = Run(
+                "plan",
+                false,
+                true,
+                success: false,
+                configure: request =>
+                {
+                    request.Targets[1].Height = -1;
+                    request.Targets[2].Expected.MetaSha256 = new string('b', 64);
+                });
+            Assert.That(invalid.Targets.Select(t => t.Status), Is.EqualTo(new[] { "create", "conflict", "conflict" }));
+        }
+
+        void RestoresImportedSpritesAndCreatedPrefabAfterLateFailure()
+        {
+            var failed = Run(
+                "apply",
+                false,
+                true,
+                success: false,
+                configure: request => request.Targets[1].Overrides[0].NodeId = "missing");
+            Assert.That(failed.TouchedAssets, Does.Contain(SpritePath("normal")));
+            Assert.That(failed.TouchedAssets, Does.Contain(TargetPath("base")));
+            Assert.That(failed.RestoredAssets, Is.EquivalentTo(failed.TouchedAssets));
+            Assert.That(failed.RecoveryRequired, Is.False);
+            foreach (var path in failed.TouchedAssets)
+            {
+                Assert.That(BuildFiles.Snapshot(path).Sha256, Is.Null);
+                Assert.That(BuildFiles.Snapshot(path).MetaSha256, Is.Null);
+            }
+            var again = Run(
+                "apply",
+                false,
+                true);
+            Assert.That(again.Targets[0].Status, Is.EqualTo("created"));
         }
 
         void RejectsReadOnlySpriteMetaBeforeAnImporterSettingsUpdate()

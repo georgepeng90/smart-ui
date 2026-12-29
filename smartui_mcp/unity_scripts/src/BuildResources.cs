@@ -319,99 +319,96 @@ namespace SmartUI.UGUI.Editor
             }
         }
 
-        internal void ValidateImages(bool verifying)
+        internal void ValidateImage(KeyValuePair<string, ImageAsset> item, bool verifying)
         {
-            foreach (var item in request.Assets)
+            var asset = item.Value;
+            var source = BuildFiles.RelativePath(asset.Path);
+            if (PrefabAssets.FileHash(source) != asset.Sha256 || !File.Exists(source))
+                throw new InvalidOperationException($"PNG source '{asset.Path}' changed or is missing.");
+            using (var reader = new BinaryReader(File.OpenRead(source)))
             {
-                var asset = item.Value;
-                var source = BuildFiles.RelativePath(asset.Path);
-                if (PrefabAssets.FileHash(source) != asset.Sha256 || !File.Exists(source))
-                    throw new InvalidOperationException($"PNG source '{asset.Path}' changed or is missing.");
-                using (var reader = new BinaryReader(File.OpenRead(source)))
-                {
-                    var header = reader.ReadBytes(24);
-                    int Dimension(int offset) => (header[offset] << 24) | (header[offset + 1] << 16) |
-                        (header[offset + 2] << 8) | header[offset + 3];
-                    if (header.Length != 24 || !header.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
-                        Dimension(16) != asset.Width || Dimension(20) != asset.Height)
-                        throw new InvalidOperationException($"PNG '{asset.Path}' does not have the declared dimensions.");
-                }
+                var header = reader.ReadBytes(24);
+                int Dimension(int offset) => (header[offset] << 24) | (header[offset + 1] << 16) |
+                    (header[offset + 2] << 8) | header[offset + 3];
+                if (header.Length != 24 || !header.Take(8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
+                    Dimension(16) != asset.Width || Dimension(20) != asset.Height)
+                    throw new InvalidOperationException($"PNG '{asset.Path}' does not have the declared dimensions.");
+            }
 
-                var content = ContentRect(asset);
-                if (!(Mode(asset) is "stretch" or "contain" or "nine_slice" or "horizontal" or "vertical") ||
-                    asset.Width <= 0 || asset.Height <= 0 || asset.Width > 16384 || asset.Height > 16384 ||
-                    content.xMin < 0 || content.yMin < 0 || content.xMax > asset.Width || content.yMax > asset.Height ||
-                    content.width <= 0 || content.height <= 0)
-                    throw new InvalidOperationException($"Image '{asset.Path}' has unsupported geometry '{Mode(asset)}'.");
-                var path = ImagePath(asset);
-                PrefabAssets.RequireAssetPath(path);
-                if (asset.OutputPath == null)
+            var content = ContentRect(asset);
+            if (!(Mode(asset) is "stretch" or "contain" or "nine_slice" or "horizontal" or "vertical") ||
+                asset.Width <= 0 || asset.Height <= 0 || asset.Width > 16384 || asset.Height > 16384 ||
+                content.xMin < 0 || content.yMin < 0 || content.xMax > asset.Width || content.yMax > asset.Height ||
+                content.width <= 0 || content.height <= 0)
+                throw new InvalidOperationException($"Image '{asset.Path}' has unsupported geometry '{Mode(asset)}'.");
+            var path = ImagePath(asset);
+            PrefabAssets.RequireAssetPath(path);
+            if (asset.OutputPath == null)
+            {
+                if (asset.ExternalPath != null)
                 {
-                    if (asset.ExternalPath != null)
-                    {
-                        BuildFiles.RequireSnapshot(
-                            path,
-                            BuildFiles.Snapshot(path),
-                            new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = asset.ExternalMetaSha256 });
-                        var importer = AssetImporter.GetAtPath(path) as TextureImporter;
-                        if (AssetDatabase.AssetPathToGUID(path) != asset.ExternalGuid || importer == null ||
-                            importer.textureType != TextureImporterType.Sprite || importer.spriteImportMode != SpriteImportMode.Single)
-                            throw new InvalidOperationException($"Read-only Sprite '{path}' requires its registered GUID and Single import mode.");
-                        var settings = new TextureImporterSettings();
-                        importer.ReadTextureSettings(settings);
-                        if (settings.spriteMeshType != SpriteMeshType.FullRect)
-                            throw new InvalidOperationException($"Read-only Sprite '{path}' requires Full Rect geometry.");
-                    }
-                    LoadSprite(asset);
-                    continue;
+                    BuildFiles.RequireSnapshot(
+                        path,
+                        BuildFiles.Snapshot(path),
+                        new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = asset.ExternalMetaSha256 });
+                    var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+                    if (AssetDatabase.AssetPathToGUID(path) != asset.ExternalGuid || importer == null ||
+                        importer.textureType != TextureImporterType.Sprite || importer.spriteImportMode != SpriteImportMode.Single)
+                        throw new InvalidOperationException($"Read-only Sprite '{path}' requires its registered GUID and Single import mode.");
+                    var settings = new TextureImporterSettings();
+                    importer.ReadTextureSettings(settings);
+                    if (settings.spriteMeshType != SpriteMeshType.FullRect)
+                        throw new InvalidOperationException($"Read-only Sprite '{path}' requires Full Rect geometry.");
                 }
-                bool usesExport = path == asset.Path;
-                if (!path.EndsWith(".png", StringComparison.Ordinal) ||
-                    (!usesExport && string.Equals(path, asset.Path, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidOperationException($"'{path}' is not a valid Sprite output path for '{asset.Path}'.");
-                BuildFiles.RequireOutputPath(
-                    request.OutputRoot,
-                    "Sprites",
-                    path);
+                LoadSprite(asset);
+                return;
+            }
+            bool usesExport = path == asset.Path;
+            if (!path.EndsWith(".png", StringComparison.Ordinal) ||
+                (!usesExport && string.Equals(path, asset.Path, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"'{path}' is not a valid Sprite output path for '{asset.Path}'.");
+            BuildFiles.RequireOutputPath(
+                request.OutputRoot,
+                "Sprites",
+                path);
 
-                var files = BuildFiles.Snapshot(path);
-                BuildFiles.RequireSnapshot(path, files, asset.Expected);
-                var statePath = BuildFiles.StatePath(request.DataRoot, "sprites", item.Key);
-                BuildFiles.RequireNoPending(statePath);
-                var state = BuildFiles.Read<SpriteState>(statePath);
-                if (state == null ? !usesExport && (files.Sha256 != null || files.MetaSha256 != null)
-                    : state.ProjectId != request.ProjectId || state.Path != path || state.Guid != AssetDatabase.AssetPathToGUID(path))
-                    throw new InvalidOperationException($"'{path}' has no matching SmartUI Sprite ownership record.");
-                if (state != null)
-                {
-                    var existingImporter = AssetImporter.GetAtPath(path) as TextureImporter;
-                    if (existingImporter != null && existingImporter.spritePixelsPerUnit != DesignPixelsPerUnit)
-                        throw new InvalidOperationException($"'{path}' TextureImporter.spritePixelsPerUnit expected {DesignPixelsPerUnit} from the SmartUI design pixel scale for '{asset.Path}', actual {existingImporter.spritePixelsPerUnit}.");
-                    // Report which import setting drifted before reporting the .meta digest conflict.
-                    if (files.MetaSha256 != state.Files.MetaSha256)
-                        LoadSprite(asset);
-                    // A shared PNG has already been verified against its registered export. Unity owns its .meta.
-                    BuildFiles.RequireSnapshot(path, files, usesExport
-                        ? new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = state.Files.MetaSha256 }
-                        : state.Files);
-                }
-                if (state != null || usesExport)
-                    PrefabAssets.RequireClean(path, AssetImporter.GetAtPath(path));
-                if (!verifying && (files.Sha256 != asset.Sha256 ||
-                    SpriteSettingsDiffer(asset, AssetImporter.GetAtPath(path) as TextureImporter)))
-                    BuildFiles.RequireWritable(path);
-                if (verifying)
-                {
-                    if (usesExport && state?.Files.Sha256 != asset.Sha256)
-                        throw new InvalidOperationException($"The current export '{path}' has no matching Sprite import. Run apply with adopt_matching disabled to import it.");
-                    if (files.Sha256 != asset.Sha256)
-                        throw new InvalidOperationException($"Generated Sprite '{path}' does not match its PNG source.");
+            var files = BuildFiles.Snapshot(path);
+            BuildFiles.RequireSnapshot(path, files, asset.Expected);
+            var statePath = BuildFiles.StatePath(request.DataRoot, "sprites", item.Key);
+            BuildFiles.RequireNoPending(statePath);
+            var state = BuildFiles.Read<SpriteState>(statePath);
+            if (state == null ? !usesExport && (files.Sha256 != null || files.MetaSha256 != null)
+                : state.ProjectId != request.ProjectId || state.Path != path || state.Guid != AssetDatabase.AssetPathToGUID(path))
+                throw new InvalidOperationException($"'{path}' has no matching SmartUI Sprite ownership record.");
+            if (state != null)
+            {
+                var existingImporter = AssetImporter.GetAtPath(path) as TextureImporter;
+                if (existingImporter != null && existingImporter.spritePixelsPerUnit != DesignPixelsPerUnit)
+                    throw new InvalidOperationException($"'{path}' TextureImporter.spritePixelsPerUnit expected {DesignPixelsPerUnit} from the SmartUI design pixel scale for '{asset.Path}', actual {existingImporter.spritePixelsPerUnit}.");
+                // Report which import setting drifted before reporting the .meta digest conflict.
+                if (files.MetaSha256 != state.Files.MetaSha256)
                     LoadSprite(asset);
-                }
+                // A shared PNG has already been verified against its registered export. Unity owns its .meta.
+                BuildFiles.RequireSnapshot(path, files, usesExport
+                    ? new FileSnapshot { Sha256 = asset.Sha256, MetaSha256 = state.Files.MetaSha256 }
+                    : state.Files);
+            }
+            if (state != null || usesExport)
+                PrefabAssets.RequireClean(path, AssetImporter.GetAtPath(path));
+            if (!verifying && (files.Sha256 != asset.Sha256 ||
+                SpriteSettingsDiffer(asset, AssetImporter.GetAtPath(path) as TextureImporter)))
+                BuildFiles.RequireWritable(path);
+            if (verifying)
+            {
+                if (usesExport && state?.Files.Sha256 != asset.Sha256)
+                    throw new InvalidOperationException($"The current export '{path}' has no matching Sprite import. Run apply with adopt_matching disabled to import it.");
+                if (files.Sha256 != asset.Sha256)
+                    throw new InvalidOperationException($"Generated Sprite '{path}' does not match its PNG source.");
+                LoadSprite(asset);
             }
         }
 
-        internal void ImportImages()
+        internal void ImportImages(BuildRollback rollback)
         {
             foreach (var item in request.Assets.Where(pair => pair.Value.OutputPath != null))
             {
@@ -435,6 +432,11 @@ namespace SmartUI.UGUI.Editor
 
                 if (needsCopy || needsSettings)
                     BuildFiles.RequireWritable(path);
+                BuildFiles.RequireSnapshot(
+                    path,
+                    BuildFiles.Snapshot(path),
+                    asset.Expected);
+                rollback.Capture(path, statePath);
                 BuildFiles.MarkPending(statePath, path);
                 PrefabAssets.EnsureOutputDirectory(path);
                 if (needsCopy)

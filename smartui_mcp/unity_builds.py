@@ -22,10 +22,43 @@ CONSTRUCTION = "unity/construction.json"
 OPERATIONS = "unity/operations"
 BUILD_SCHEMA_VERSION = 4
 _RESULT_TARGET_STATES = {
-    "plan": {"create", "update", "verify", "keep", "conflict"},
-    "apply": {"created", "updated", "verified", "unchanged", "failed"},
-    "verify": {"verified", "failed"},
+    "plan": {"create", "update", "verify", "keep", "conflict", "skipped"},
+    "apply": {"created", "updated", "verified", "unchanged", "failed", "skipped", "rolled_back", "recovery_required"},
+    "verify": {"verified", "failed", "skipped"},
 }
+
+
+def _file_digest(path):
+    if not path.exists():
+        return None
+    return _sha(path.read_bytes())
+
+
+def _output_differences(layout, request, record):
+    differences = []
+
+    def compare(path, expected):
+        actual = _file_digest(path)
+        if actual != expected:
+            differences.append({"path": layout.relative(path), "expected": expected, "actual": actual})
+
+    def check(path, kind, key, expected, baseline):
+        compare(layout.resolve(path), expected["sha256"])
+        compare(layout.resolve(path + ".meta"), expected["meta_sha256"])
+        state = f"unity/import-state/{kind}/{key}.json"
+        compare(layout.persistent(state), baseline)
+        compare(layout.persistent(state + ".pending"), None)
+
+    for target in request["targets"]:
+        expected = target["expected"]
+        check(target["path"], target["kind"], target["id"],
+              {"sha256": expected["prefab_sha256"], "meta_sha256": expected["meta_sha256"]},
+              expected["baseline_sha256"])
+    for key, asset in request["assets"].items():
+        if asset.get("output_path"):
+            check(asset["output_path"], "sprites", key, asset["expected"],
+                  record.get("sprite_baselines", {}).get(key))
+    return differences
 
 
 def check_localization(keys, source, generated, placeholders):
@@ -388,6 +421,10 @@ class UnityBuildStore:
                       "registry_revision": snapshot.registry_revision, "construction_revision": snapshot.construction_revision,
                       "bindings": {key: deepcopy(construction["bindings"].get(key, {})) for key in page_ids},
                       "error": None, "result_sha256": None}
+            record["sprite_baselines"] = {
+                key: _file_digest(layout.persistent(f"unity/import-state/sprites/{key}.json"))
+                for key, asset in request["assets"].items() if asset.get("output_path")
+            }
             self.projects._publish_batch(layout, {
                 root / request_path: _bytes(request), layout.persistent(f"{OPERATIONS}/{request_id}/operation.json"): _bytes(record)})
             size_checks = {target["id"]: reference_size_check(snapshot.source, target)
@@ -614,6 +651,8 @@ class UnityBuildStore:
             if path.parent.name == except_id:
                 continue
             record = self._operation_record(layout, path.parent.name)
+            if record["operation"] in ("plan", "verify"):
+                continue
             if record["status"] not in ("running", "indeterminate", "reconcile_required"):
                 continue
             if asset_ids is not None and not asset_ids.intersection(self._request_file(layout, record)["assets"]):
@@ -683,6 +722,8 @@ class UnityBuildStore:
             status, message = ("indeterminate" if error.indeterminate else "failed"), str(error)
         result_path = directory / "result.json"
         if not result_path.is_file():
+            if request["operation"] in ("plan", "verify"):
+                status = "failed"
             with self.projects._lock(root):
                 layout = ProjectLayout(root)
                 record = self._operation_record(layout, request_id)
@@ -698,12 +739,49 @@ class UnityBuildStore:
             raise ProjectError(f"已核对的 Unity 结果文件缺失或摘要已改变：{path}")
         return json.loads(data)
 
+    def recover(self, project_root, request_id, *, confirm_stopped=False):
+        """只关闭已经停止且没有遗留写入的请求，不修改 Unity 资源或伪造回执。"""
+        root = self.projects._root(project_root)
+        with self.projects._lock(root):
+            layout = ProjectLayout(root)
+            directory, record, request = self._operation(root, request_id)
+            if record["status"] not in ("running", "indeterminate", "reconcile_required"):
+                raise ProjectError("仅允许核对未完成的 Unity 请求")
+            result = directory / "result.json"
+            differences = _output_differences(layout, request, record)
+            report = {"request_id": request_id, "status": record["status"], "differences": differences,
+                      "has_result": result.is_file(), "closed": False}
+            if confirm_stopped is not True:
+                return report
+            if differences:
+                raise ProjectError("目标、基线或 .pending 与请求前不一致，请先核对恢复，不能关闭请求")
+            if result.exists() and record["status"] != "reconcile_required":
+                raise ProjectError("已有执行回执，请先使用 project_reconcile_unity_build")
+            # The Editor claims this file exclusively before applying. A delayed dispatch
+            # cannot create the same file after recovery has cancelled the request.
+            gate = layout.persistent(f"{OPERATIONS}/{request_id}/apply.claim")
+            try:
+                try:
+                    claim = gate.open("xb")
+                except FileExistsError:
+                    claim = gate.open("r+b")
+                with claim:
+                    if _output_differences(layout, request, record) or result.is_file() != report["has_result"]:
+                        raise ProjectError("请求现场已变化，请重新核对")
+                    record.update(status="failed", closed=True, error="已确认执行停止，文件与请求前一致，关闭此次请求")
+                    self.projects._publish_batch(layout, {directory / "operation.json": _bytes(record)})
+            except OSError as error:
+                raise ProjectError(f"无法确认 Unity 请求已停止：{error}") from error
+            return {**report, "closed": True, "status": "failed"}
+
     def reconcile(self, project_root, request_id):
         root = self.projects._root(project_root)
         with self.projects._lock(root):
             directory, record, request = self._operation(root, request_id)
             if record["status"] == "prepared":
                 raise ProjectError("尚未执行的请求不能 reconcile")
+            if record.get("closed"):
+                return {"request_id": request_id, "status": "failed", "error": record["error"]}
             path = ProjectLayout(root).persistent(f"{OPERATIONS}/{request_id}/result.json")
             if record["result_sha256"] is not None:
                 return {"request_id": request_id, "status": record["status"], "result": self._recorded_result(path, record),
@@ -719,8 +797,10 @@ class UnityBuildStore:
                     raise ProjectError("Unity 结果与本次请求的身份或摘要不符")
                 if result.get("status") not in ("success", "failed") or not isinstance(result.get("targets"), list):
                     raise ProjectError("Unity 结果状态或目标列表无效")
-                snapshot = self._current_inputs(root, record, request, executed=True)
-                registry, effective = snapshot.registry, snapshot.effective
+                if result.get("recovery_required") or any(
+                    isinstance(item, dict) and item.get("status") == "recovery_required" for item in result["targets"]
+                ):
+                    raise ProjectError(f"Unity 未能完整恢复资源，请检查备份 {result.get('recovery_path')}")
                 expected = {(item["kind"], item["id"]): item for item in request["targets"]}
                 seen = set()
                 for item in result["targets"]:
@@ -728,13 +808,26 @@ class UnityBuildStore:
                     if key not in expected or key in seen or item["path"] != expected[key]["path"]:
                         raise ProjectError("Unity 结果的目标或路径与请求不符")
                     if item["status"] not in _RESULT_TARGET_STATES[request["operation"]] or (
-                        result["status"] == "success" and item["status"] in ("failed", "conflict")
+                        result["status"] == "success" and item["status"] in ("failed", "conflict", "skipped", "rolled_back", "recovery_required")
                     ):
                         raise ProjectError(f"Unity 结果的目标状态无效：{key} {item['status']}")
                     seen.add(key)
-                    if request["operation"] == "plan" or item["status"] not in ("created", "updated", "verified", "unchanged"):
-                        continue
-                    target = expected[key]
+                if seen != expected.keys():
+                    raise ProjectError("Unity 结果缺少请求目标，不能认定执行完成")
+
+                # A rejected or fully restored batch publishes only its receipt. It need not
+                # register a Prefab against inputs that may have changed while Unity ran.
+                outputs = [item for item in result["targets"]
+                           if item["status"] in ("created", "updated", "verified", "unchanged")]
+                if result["status"] == "failed" and not outputs:
+                    if request["operation"] == "apply" and _output_differences(ProjectLayout(root), request, record):
+                        raise ProjectError("Unity 失败后产物与请求前不一致，请核对实际文件和恢复记录")
+                    snapshot = None
+                else:
+                    snapshot = self._current_inputs(root, record, request, executed=True)
+                    registry, effective = snapshot.registry, snapshot.effective
+                for item in outputs:
+                    target = expected[item["kind"], item["id"]]
                     if target["kind"] == "page":
                         sources = sorted({request["controls"][node["control_id"]]["guid"]
                                           for node in target["nodes"] if node["kind"] == "control"})
@@ -762,15 +855,13 @@ class UnityBuildStore:
                         slot_sources = self.unity._slot_sources(registry, effective, key, file["slot_bindings"])
                         registry["controls"][key]["prefab"] = {"file": file, "slot_sources": slot_sources,
                             "contract_sha256": _contract(effective[key])}
-                if seen != expected.keys():
-                    raise ProjectError("Unity 结果缺少请求目标，不能认定执行完成")
                 record.update(status="completed" if result["status"] == "success" else "failed",
                               result_sha256=_sha(data), error=result.get("error"))
                 artifacts = {directory / "operation.json": _bytes(record)}
-                if request["operation"] != "plan":
+                if snapshot is not None and request["operation"] != "plan":
                     self.unity._write(root, snapshot, artifacts, include_catalog=False)
                 else:
-                    self.projects._publish_batch(snapshot.layout, artifacts)
+                    self.projects._publish_batch(ProjectLayout(root), artifacts)
                 return {"request_id": request_id, "status": record["status"], "result": result,
                         "bindings": record["bindings"], "runtime_validation": "not_performed"}
             except (ProjectError, ValueError, OSError, KeyError, TypeError) as error:

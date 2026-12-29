@@ -20,7 +20,7 @@ description: 维护 Unity 控件目录与制作定义，通过 Unity CLI 构建�
 4. 用 `project_prepare_unity_build` 准备控件的 `plan` 请求，再通过 `project_execute_unity_build` 执行预检。输入明确且在用户已授权范围内时，继续准备并执行 `apply`，无需额外逐步审批。仅用于目录展示的图片无需单独导入。每批按依赖先构建基础、再构建变体或复合控件。工具核对实际产物后登记和维护使用文档；已有资源通过 `project_register_unity_prefab` 登记，不由生成器接管内部结构。
 5. 通过 [page-composition](../page-composition/SKILL.md) 在正式页面中使用 `control` 节点，保留稳定实例 ID、排列和明确参数。生成的控件可以按公开范围调整实例宽高。先用实际尺寸试排，再确认内部锚点能复现排版，尤其要检查伸缩背景和居中文案。引用外部预制体时保持设计尺寸。用 `project_set_unity_bindings` 保存公开业务槽位的键；当前不生成业务回调。先完成控件构建登记，再另行按 `page_ids` 准备和执行页面构建，不复制坐标到另一份布局。
 6. 共用修改先应用到对应控件，再处理受影响变体和页面。未变化的本地声明只需复验。缺资源、制作输入未应用、对象身份或受管属性冲突时修正明确的问题。已生成预制体的节点、层级、嵌套来源、Button 目标或公开槽位发生变化时，需要单独迁移。
-7. 无关资料变化不要求重建请求。执行前若目标或依赖已变化，核对差异后重新准备。CLI 超时、结果缺失或登记失败时保留 `request_id`，用 `project_reconcile_unity_build` 核对同一次执行。请求和结果留在 `smart-ui/unity/operations/`，目标基线及未完成写入记录留在 `smart-ui/unity/import-state/`。始终没有完整回执或仍有 `.pending` 时，人工核对已有文件和中断记录。当前工具会报告并拦截冲突，没有自动解锁或重放。
+7. 按目标查看预检冲突，修复后重新准备。执行失败时核对 `touched_assets`、`restored_assets` 和 `recovery_required`。保存未恢复的备份及 `restore.json`。只读请求超时不阻塞构建。写入请求中断时先用原 `request_id` 调用 `project_reconcile_unity_build`。若回执无法核对，先用 `project_recover_unity_build` 检查差异。只有确认原执行已停止、没有待登记结果、文件及基线未变化且没有 `.pending` 时才传 `confirm_stopped=true` 关闭原请求。不要删除记录或重放请求。
 8. 需要单独交付手工指定的静态实例时，使用 `project_prepare_unity_handoff`；该操作只保存清单。汇报实际请求、产物和核对范围，分别说明工具层检查、真实 Editor 保存重开、场景引用与交互、美术确认。验证工程条件和验收用例见 [预制体复用方案](../../docs/unity-prefab-reuse-plan.md)。
 
 ## 复用现有 Sprite 和校准文字
