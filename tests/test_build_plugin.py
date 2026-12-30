@@ -29,7 +29,10 @@ def test_distribution_includes_plugin_assets_and_unity_build_script(tmp_path):
         entry = Path("skills") / skill / "SKILL.md"
         assert (distribution / entry).read_bytes() == (source / entry).read_bytes()
     packaged = distribution / script_directory / "SmartUIBuild.cs"
-    assert list(distribution.rglob("*.cs")) == [packaged]
+    inspector = distribution / script_directory / "InspectUGUI.cs"
+    assert set(distribution.rglob("*.cs")) == {packaged, inspector}
+    assert inspector.read_bytes() == (source / script_directory / inspector.name).read_bytes()
+    assert (distribution / "skills/unity-integration/references/reskin.md").is_file()
     script = packaged.read_text(encoding="utf-8")
     assert "public static object Execute(string requestPath)" in script
     assert "class BuildExecution" in script

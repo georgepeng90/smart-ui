@@ -13,6 +13,9 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_define_unity_control` | 传入 `expected_revision`、`control_id`、完整 `definition`，定义或更新控件 |
 | `project_register_unity_prefab` | 传入 `expected_revision`、`control_id`、`path`、`guid`、`slot_bindings`，核对并登记实际文件 |
 | `project_prepare_unity_handoff` | 传入 `expected_revision`、`handoff_id`、`request`，检查来源与实例并生成清单 |
+| `project_inspect_unity_prefab` | 只读采集已有 Prefab 的组件、层级、布局、图像和绑定 |
+| `project_inspect_unity_instance` | 只读采集已加载场景的实例，记录当时的播放状态、Canvas、相机和组件值 |
+| `project_compare_unity_prefab` | 比较本机两份界面快照，列出节点、开关、图像、事件及引用差异 |
 | `project_check_delivery` | 按 `control_ids` 和 `page_ids` 批量检查静态试排和 Unity 构建条件，可用 `verify_request_ids` 核对指定的 Editor 复验回执 |
 | `project_unity_build_context` | 读取构建配置、制作定义、已解析的控件和请求状态 |
 | `project_configure_unity_build` | 传入 `expected_revision`、完整 `config`，设置 TMP 字体、材质、构建根目录和可选只读 Sprite |
@@ -34,6 +37,20 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 保存正式页面、批量导入或替换分组改变引用关系时，页面、目录文档和登记摘要在同一批次发布。读取或预演不会写入文档。需要重新生成文档时，从 `project_unity_context` 读取现有控件的 `definition` 和目录 `revision`，用 `project_define_unity_control` 原样保存该控件。使用原始定义可以保留继承关系。文档和登记应随相关页面一起纳入项目的 Git 提交。
 
 重新准备同一 ID 的静态交付前，工具会检查该清单的文件、摘要和请求，拒绝覆盖异常清单。其他清单文件的缺失或改动不阻止当前操作。工程持久化资料随 Git 保存。
+
+## 检查已有的 Unity 界面
+
+只需要当前 Unity 工程、运行中的目标 Editor 和可用的 Unity CLI `script run`。可直接从业务 Prefab 开始，无需创建制作项目、定义控件或登记资源。检查脚本不会保存或实例化 Prefab、切换场景、改变播放状态或触发交互。已有业务页面的核对顺序见[换肤与验收](../skills/unity-integration/references/reskin.md)。
+
+所有调用都传工程绝对路径 `project_root`。例如改版前和保存后各调用一次 `project_inspect_unity_prefab`，传 `prefab_path="Assets/UI/Collection.prefab"` 和 `root_path="Body/Slots"`。在业务入口切换到待查状态后，调用 `project_inspect_unity_instance`，传 `hierarchy_path="/Canvas/Collection(Clone)"` 与相同的 `root_path`。省略相对路径时检查目标及全部子节点。场景路径须唯一，重名时可改查共同父级。编辑态检查结果的 `is_playing` 为 false。
+
+检查结果包含 `node_count`、节点摘要 `nodes`、`snapshot_id` 和完整记录 `snapshot_path`。摘要可用 `offset`、`limit` 控制展示范围，默认从头展示 40 个节点，最多 200 个。每次调用都会重新采集。要复核同一时刻的数据，读取已返回的文件。记录按内容摘要保存到工程的 `.smartui/temp/unity-inspections/`，只用于本机诊断，不进入制作资料或构建基线。
+
+- 对照 `active_self`、祖先开关合成的 `active_chain`、`image.enabled` 和 `image.effective_enabled`。最后一项只说明激活链和图像开关均已打开。透明度、材质、遮罩及遮挡仍可能使图像不可见。资源对象的 `active_in_hierarchy` 无法代表实际场景。
+- 查看 `image.sprite`、`override_sprite` 与 `effective_sprite` 的 GUID、文件 ID 和边框。当前 uGUI 的公开属性会合并默认图与覆盖图。检查脚本读取 `m_OverrideSprite` 区分显式覆盖，字段不可用时报告 Unity 版本并停止。实例另有渲染器颜色、继承透明度和屏幕角点等信息，屏幕原点在左下角。实际材质、图集与设备渲染仍需看图。
+- 结合 `ancestors`、`components`、`prefab_source` 与 `button` 查看父级影响、序列化对象引用、嵌套来源、持久事件的目标、方法和开关。不会收集业务文本、事件参数或运行时代码注册的回调。参数、绑定路径、动画与业务切换须另查项目实现和现场。
+
+调用 `project_compare_unity_prefab`，将两次检查的摘要分别传给 `before_id`、`after_id`。结果按 `review_counts` 汇总需复核的项目，`changes` 给出节点、字段、前值和后值。默认展示 50 条，可用 `offset`、`limit` 分页，最多 200 条。同一 Prefab 根按持久对象 ID 对比，其他情况按所选根的相对路径对比。路径不唯一时拒绝猜测。场景与资源的差异可能由业务赋值引起，结合状态和实际画面判断合理性。该检查独立于受管构建的 `verify`，不会自动修改或删除节点。
 
 ## 检查交付条件和复验回执
 

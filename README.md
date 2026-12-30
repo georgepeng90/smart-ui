@@ -1,6 +1,6 @@
 # SmartUI PhotoCraft 本地制作插件
 
-SmartUI PhotoCraft v0.29.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
+SmartUI PhotoCraft v0.30.0 是通用游戏 UI 制作工具。通过项目 Python 程序制作 PhotoCraft 可编辑组件，管理参考、风格、文字规范、图像资产、正式 PNG 导出和页面布局。页面支持分组排列、对齐、弹性区域、安全区及多场景预览。独立图标由宿主图像工具生成或编辑，SmartUI 登记实际文件和真实来源。Unity 接入工具维护控件制作定义和预制体登记，正式页面可以引用控件并用于静态预览和 uGUI 构建。
 
 外部设计、部分参考和自主设计可以使用同一套控件库与可编辑布局。Agent 负责理解来源、区分固定视觉和动态内容，按[设计导入流程](docs/project-tools.md#批量导入可编辑设计)登记原图和布局。SmartUI 负责控件、文字角色、静态试排和正式构建。已导入工程的兼容 Sprite 可以按路径和 GUID 只读复用。最终画面与交互在项目实际入口核对。
 
@@ -57,6 +57,8 @@ codex plugin add smartui-photocraft@smartui-local
 `project_page_dependencies` 查询组件、图像、文字样式的页面使用位置及过期原因。按查询结果重新导出受影响的图素，再用 `project_rebuild_pages` 集中重建需要更新的页面。接口见[项目工具说明](docs/project-tools.md)。
 
 从已完成的页面中选取通用分组，用 `project_extract_control` 提取控件，再用 `project_replace_with_control` 替换选中的同类分组。新页面通过 `control` 实例复用控件，按需传入文案和图片。提取、替换和浏览器预览可在没有 Unity 的项目中完成。详见[从页面分组提取和替换控件](docs/project-tools.md#从页面分组提取和替换控件)。
+
+已有业务界面可直接用 `project_inspect_unity_prefab` 和 `project_inspect_unity_instance` 检查静态资源与场景实例。用 `project_compare_unity_prefab` 复核改动前后的组件开关、图像、引用和事件。详见[已有界面换肤与验收](skills/unity-integration/references/reskin.md)。
 
 用 [`project_check_delivery`](docs/unity-tools.md#检查交付条件和复验回执) 同时检查控件、页面的静态试排及工程依赖，按需核对指定的复验回执。使用 `unity-integration` 将控件接入工程。Unity CLI 的 `script run` 在目标 Editor 中运行插件随附的构建脚本，生成基础 Prefab、Prefab Variant 和包含嵌套实例的页面 Prefab。实际工程的保存重开、覆盖语义、对象引用及运行效果分别验收。接口、适配范围和工程接入条件见 [Unity 接入工具](docs/unity-tools.md)。
 

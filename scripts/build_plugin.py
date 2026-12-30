@@ -34,9 +34,10 @@ def main():
         shutil.copy2(root / relative, destination)
     unity_script = target / SCRIPT_DIRECTORY.relative_to(root) / SCRIPT_NAME
     unity_script.parent.mkdir(parents=True)
+    shutil.copy2(SCRIPT_DIRECTORY / "InspectUGUI.cs", unity_script.parent)
     write_script(unity_script)
     print("插件构建目录：", target)
-    print("文件数：", len(files) + 1)
+    print("文件数：", len(files) + 2)
 
 
 if __name__ == "__main__":

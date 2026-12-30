@@ -579,6 +579,29 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         return await asyncio.to_thread(unity.prepare_handoff, project_root, expected_revision, handoff_id, request)
 
     @server.tool()
+    async def project_inspect_unity_prefab(project_root: str, prefab_path: StrictStr, root_path: StrictStr = "",
+                                           offset: StrictInt = 0, limit: StrictInt = 40) -> Any:
+        """只读采集工程现有 Prefab。可限定根下的相对路径。返回摘要和本机完整记录，不要求登记控件。"""
+        from .unity_inspection import inspect_ui
+        return await asyncio.to_thread(inspect_ui, project_root, prefab_path=prefab_path, root_path=root_path,
+                                       offset=offset, limit=limit)
+
+    @server.tool()
+    async def project_inspect_unity_instance(project_root: str, hierarchy_path: StrictStr, root_path: StrictStr = "",
+                                             offset: StrictInt = 0, limit: StrictInt = 40) -> Any:
+        """只读采集已加载场景中的完整层级路径，可限定相对路径。保留当前播放状态，按业务状态分别采集。"""
+        from .unity_inspection import inspect_ui
+        return await asyncio.to_thread(inspect_ui, project_root, hierarchy_path=hierarchy_path, root_path=root_path,
+                                       offset=offset, limit=limit)
+
+    @server.tool()
+    async def project_compare_unity_prefab(project_root: str, before_id: StrictStr, after_id: StrictStr,
+                                           offset: StrictInt = 0, limit: StrictInt = 50) -> Any:
+        """按两次检查的 snapshot_id 对比同一界面的层级、启用、图像、布局和绑定变化，优先列出需复核项。"""
+        from .unity_inspection import compare_ui
+        return await asyncio.to_thread(compare_ui, project_root, before_id, after_id, offset=offset, limit=limit)
+
+    @server.tool()
     async def project_unity_build_context(project_root: str) -> Any:
         """读取 Unity 制作定义、构建配置、独立 revision 和执行状态，不连接 Editor。"""
         return await asyncio.to_thread(unity_builds.context, project_root)

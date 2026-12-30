@@ -1,18 +1,25 @@
 ---
 name: unity-integration
-description: 维护 Unity 控件目录与制作定义，通过 Unity CLI 构建基础预制体、变体和正式页面的嵌套实例，核对结果并登记。也可登记已有预制体和准备静态交付清单。
+description: 为已有 Unity 业务界面换肤，检查 Prefab 和场景实例、比较改动前后状态、核对绑定与交互。也可维护控件目录与制作定义，通过 Unity CLI 构建并登记基础预制体、变体和嵌套页面，准备静态交付清单。
 ---
 
-# 制作 Unity 控件并构建嵌套页面
+# 为已有 Unity 界面换肤或构建控件与页面
+
+根据目标选择流程。交付前按[设计稿和 Unity 交付检查](../../docs/ui-delivery-checklists.md)核对适用项。
+
+操作 Unity 时，为当前任务编写的临时脚本统一放在目标 Unity 工程根目录的 `.smartui/temp/`。使用 Unity CLI 执行时，向 `unity command --project-path <工程> "script run" --file <脚本>` 传入实际工程和脚本的绝对路径。
+
+## 已有业务界面换肤
+
+原界面已有脚本、事件或运行时状态时，先读[已有业务界面换肤与验收](references/reskin.md)。从原 Prefab 和真实业务入口开始，不要求先建立受管页面。按区域核对取材和绑定，分别检查组件状态与业务切换。用 `project_inspect_unity_prefab`、`project_inspect_unity_instance` 只读观察，用 `project_compare_unity_prefab` 对照同一目标的两次记录。外部 Prefab 由原工程维护，生成器不接管。
+
+## 构建受管控件和页面
 
 先按[控件库](../control-library/SKILL.md)检查现有控件、公开参数和使用位置。可试排、已登记文件、已在目标 Editor 回读和已在游戏中验证是不同结论。已有可编辑分组可以直接提取控件并复用，再补充工程要求的状态和绑定。
 
 先用 `project_check_delivery` 同时检查控件与页面。`ready_to_plan` 说明可以准备构建计划。若页面缺少已登记的预制体，先按 `dependency_control_ids` 处理控件。遇到 `sprite_override_geometry` 时，查看 `differences` 并核对原图与替换图的尺寸和几何，在发起请求前改用匹配的图像。完成 `verify` 后把复验请求 ID 放入 `verify_request_ids`，检查哪些目标的 `matched_verify_request_ids` 仍匹配本次资料。此查询不启动 Editor。
 
-交付前执行[设计稿和 Unity 交付检查](../../docs/ui-delivery-checklists.md)。
 人工调整后先用只读请求核对差异。采纳的变化写入对应设计来源，重新构建预览后按清单更新同步基线。
-
-操作 Unity 时，为当前任务编写的临时脚本统一放在目标 Unity 工程根目录的 `.smartui/temp/`。使用 Unity CLI 执行时，向 `unity command --project-path <工程> "script run" --file <脚本>` 传入实际工程和脚本的绝对路径。
 
 1. 读取 `unity_protocol_schema`、`project_context`、`project_unity_context` 和 `project_unity_build_context`，确认实际工程、固定的 `smart-ui/` 资料目录、公开目录、制作定义和各自的 revision。创建项目时不传 `data_root`；返回值为 `smart-ui`。`project_root` 始终传工程根目录的绝对路径。公开目录与构建资料独立版本化，首次写入各自使用 `null`。字段及当前限制见 [Unity 接入工具](../../docs/unity-tools.md)。
 2. 需要一起保存公开定义和制作定义时，用 `project_define_unity_recipe` 传入完整的 `definition`、`recipe` 和两份资料的 revision。只维护公开目录时用 `project_define_unity_control`。基础控件用 `base`，变体用 `variant` 和显式属性差异，引用现有工程资产用 `external` 预览定义。用 `root_layout` 保存内部排列，用 `unity_adaptation` 按内部节点 ID 保存锚点和轴心。控件本身在父级中的位置和适配由实例决定。始终传入必填参数。省略可选参数表示继承，显式传入与默认值相同的参数仍表示覆盖。不要从 PNG 或说明文字猜测组件层级。
@@ -29,7 +36,7 @@ description: 维护 Unity 控件目录与制作定义，通过 Unity CLI 构建�
 
 保留项目已有的平台压缩覆盖。准备请求后若 `.meta` 变动，先重新准备并核对受管属性。文字预检会使用备用字体，范围仅限制作定义中的文本。业务动态文字仍需在实际语言和运行状态下复查。
 
-同一文件只由一个工具维护。已导入的正式 Sprite 按图素 ID 登记 `path` 和 `guid`，使用同一原图的文件摘要与几何。来源文件在项目制作资料中留存，Unity 使用已有文件。导入设置冲突时停止引用并核对，不改共享图。用既有业务 Prefab 换肤时，检查其引用、事件、数组、运行时赋图与语言刷新，按项目流程接入，避免自动接管原文件。
+同一文件只由一个工具维护。已导入的正式 Sprite 按图素 ID 登记 `path` 和 `guid`，使用同一原图的文件摘要与几何。来源文件在项目制作资料中留存，Unity 使用已有文件。导入设置冲突时停止引用并核对，不改共享图。
 
 使用可见描边或投影时，用 `project_check_delivery` 定位 `font_effects`。实际检查同图集 TMP 材质和设计样例后，再登记角色的 `effects_sha256`。不能把检查结果里的摘要直接自动填回配置。按[材质校准流程](../../docs/unity-tools.md#映射有描边或投影的文字)复查字形边缘、行高和投影。浏览器与线性空间 Canvas 的半透明叠色可能不同，按游戏实际渲染条件核验。构建回读后从业务入口切换状态、文案和分辨率，对照截图并检查交互。
 
@@ -51,7 +58,7 @@ description: 维护 Unity 控件目录与制作定义，通过 Unity CLI 构建�
 通过 `unity_adaptation.<节点ID>.annotate=false` 隐藏重复内部节点的标记；默认 true，只影响该节点，
 不递归隐藏子节点，不改变布局、Unity 属性或约束缺项检查。不得仅按图像或文字相似度自动去重。
 
-## 必须执行的层级与交付要求
+## 新建布局和正式设计稿的层级与交付要求
 
 先定义真实语义层级，再排列元素：页面 → 功能区块 → 列表／条目／复合控件 → 内部图文。
 无背景、透明的区块也必须有 group／RectTransform 容器。归属同一区块的元素放入其子层级，

@@ -73,6 +73,25 @@ class UnityCliClient:
                     raise UnityCliError(f"Unity CLI 命令 {COMMAND_ID} 的 {name} 参数定义不匹配（要求 {kind}）：{project}")
         return registration, result_only
 
+    def inspect_ui(self, project_root, request):
+        project = Path(project_root).resolve()
+        registration, result_only = self._inspect(project)
+        if registration is None:
+            raise UnityCliError(f"目标 Unity Editor 未登记官方命令 {COMMAND_ID}：{project}")
+        script = SCRIPT_DIRECTORY / "InspectUGUI.cs"
+        if not script.is_file() or script.resolve().is_relative_to(project / "Assets"):
+            raise UnityCliError(f"需要插件随附的独立检查脚本：{script}")
+        response = self._run(
+            project, COMMAND_ID, "--file", str(script), "--entry", "SmartUI.UGUI.Editor.InspectUGUI.Main",
+            "--args", json.dumps([json.dumps(request, ensure_ascii=False)], ensure_ascii=False),
+            "--mode", "ephemeral", "--timeout", str(self.timeout_seconds), executing=True, read_only=True, result_only=result_only,
+        )
+        execution = response if result_only else response["data"].get("result")
+        result = execution.get("result") if isinstance(execution, dict) else None
+        if not isinstance(result, dict) or type(result.get("is_playing")) is not bool:
+            raise UnityCliError(f"缺少 Unity 界面检查结果：{execution}")
+        return result
+
     def execute(self, project_root, request_path):
         project = Path(project_root).resolve()
         request = Path(request_path).absolute()
@@ -141,7 +160,8 @@ class UnityCliClient:
         except OSError as exc:
             raise UnityCliError(f"{context}无法启动：{exc}") from exc
 
-    def _run(self, project, *arguments, result_only, executing=False):
+    def _run(self, project, *arguments, result_only, executing=False, read_only=False):
+        may_write = executing and not read_only
         argv = [
             "unity", "--format", "json", "--no-banner", "--non-interactive",
             "command", "--project-path", str(project), "--timeout", str(self.timeout_seconds),
@@ -151,7 +171,7 @@ class UnityCliClient:
         argv.extend(arguments)
         operation = COMMAND_ID if executing else "命令发现"
         context = f"Unity CLI {operation}（{project}）"
-        completed = self._invoke(argv, context, executing=executing)
+        completed = self._invoke(argv, context, executing=may_write)
         try:
             response = json.loads(completed.stdout)
         except ValueError:
@@ -165,7 +185,7 @@ class UnityCliClient:
             details = "\n".join(filter(None, (stdout, stderr)))
             raise UnityCliError(
                 f"{context}失败（退出码 {completed.returncode}）：{details}",
-                indeterminate=executing,
+                indeterminate=may_write,
                 response=response,
             )
         # 命令目录始终含目标工程，只有脚本执行的 --result-only 响应省略了外层信息。
@@ -173,21 +193,21 @@ class UnityCliClient:
             return response
         if not isinstance(data, dict) or response.get("success") is not True:
             raise UnityCliError(
-                f"{context}返回了无效的 Unity CLI JSON 响应", indeterminate=executing, response=response,
+                f"{context}返回了无效的 Unity CLI JSON 响应", indeterminate=may_write, response=response,
             )
         expected = f"command {COMMAND_ID}" if executing else "command"
         if response.get("command") != expected or (executing and data.get("command") != COMMAND_ID):
             raise UnityCliError(
                 f"{context}返回的命令不匹配，command={response.get('command')!r}，data.command={data.get('command')!r}",
-                indeterminate=executing, response=response,
+                indeterminate=may_write, response=response,
             )
         target = data.get("target")
         reported_path = target.get("projectPath") if isinstance(target, dict) else None
         if not isinstance(reported_path, str) or not Path(reported_path).is_absolute() or Path(reported_path).resolve() != project:
             raise UnityCliError(
                 f"{context}返回的工程路径不匹配：{reported_path!r}",
-                indeterminate=executing, response=response,
+                indeterminate=may_write, response=response,
             )
         if executing and data.get("success") is not True:
-            raise UnityCliError(f"{context}失败，未返回有效的执行状态", indeterminate=True, response=response)
+            raise UnityCliError(f"{context}失败，未返回有效的执行状态", indeterminate=may_write, response=response)
         return response

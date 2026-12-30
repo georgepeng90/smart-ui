@@ -23,6 +23,7 @@ TOOL_NAMES = {
     "photocraft_status", "photocraft_inspect_document", "photocraft_preview",
     "project_create", "project_context", "project_add_reference", "project_inspect_reference",
     "project_update_style", "project_update_typography", "project_repair_typography", "project_update_ui_settings",
+    "project_inspect_unity_prefab", "project_inspect_unity_instance", "project_compare_unity_prefab",
     "project_check_delivery", "project_check_localization", "project_compare_unity_screenshot",
     "project_set_public_images", "project_search_reusable", "project_inspect_control", "project_find_repetitions",
     "project_extract_control", "project_replace_with_control",
