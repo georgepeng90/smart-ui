@@ -58,7 +58,7 @@ codex plugin add smartui-photocraft@smartui-local
 
 从已完成的页面中选取通用分组，用 `project_extract_control` 提取控件，再用 `project_replace_with_control` 替换选中的同类分组。新页面通过 `control` 实例复用控件，按需传入文案和图片。提取、替换和浏览器预览可在没有 Unity 的项目中完成。详见[从页面分组提取和替换控件](docs/project-tools.md#从页面分组提取和替换控件)。
 
-已有业务界面可直接用 `project_inspect_unity_prefab` 和 `project_inspect_unity_instance` 检查静态资源与场景实例。用 `project_compare_unity_prefab` 复核改动前后的组件开关、图像、引用和事件。详见[已有界面换肤与验收](skills/unity-integration/references/reskin.md)。
+已有业务界面可直接用 `project_inspect_unity_prefab` 和 `project_inspect_unity_instance` 检查静态资源与场景实例。用 `project_compare_unity_prefab` 复核改动前后的组件开关、图像、引用和事件。用 `project_audit_unity_visual_layers` 分状态估算同级图像的遮挡。详见[已有界面换肤与验收](skills/unity-integration/references/reskin.md)。
 
 用 [`project_check_delivery`](docs/unity-tools.md#检查交付条件和复验回执) 同时检查控件、页面的静态试排及工程依赖，按需核对指定的复验回执。使用 `unity-integration` 将控件接入工程。Unity CLI 的 `script run` 在目标 Editor 中运行插件随附的构建脚本，生成基础 Prefab、Prefab Variant 和包含嵌套实例的页面 Prefab。实际工程的保存重开、覆盖语义、对象引用及运行效果分别验收。接口、适配范围和工程接入条件见 [Unity 接入工具](docs/unity-tools.md)。
 

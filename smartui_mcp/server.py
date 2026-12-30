@@ -602,6 +602,13 @@ def create_server(client: PhotoCraftClient | None = None) -> FastMCP:
         return await asyncio.to_thread(compare_ui, project_root, before_id, after_id, offset=offset, limit=limit)
 
     @server.tool()
+    async def project_audit_unity_visual_layers(project_root: str, snapshot_id: StrictStr,
+                                                offset: StrictInt = 0, limit: StrictInt = 50) -> Any:
+        """用本机界面快照和当前工程 PNG 估算同级 Image 的重复与遮挡。按状态分别复核，不能替代实际画面。"""
+        from .unity_visual_audit import audit_ui
+        return await asyncio.to_thread(audit_ui, project_root, snapshot_id, offset=offset, limit=limit)
+
+    @server.tool()
     async def project_unity_build_context(project_root: str) -> Any:
         """读取 Unity 制作定义、构建配置、独立 revision 和执行状态，不连接 Editor。"""
         return await asyncio.to_thread(unity_builds.context, project_root)

@@ -34,6 +34,7 @@
 
 1. 先核实 `match_by` 和两次检查范围，按 `review_counts` 优先复核风险项，再查其余分页差异。核对节点身份、父级、顺序、组件及布局是否符合预期。脚本引用、监听和运行时写入另查代码与实际回调。
 2. 显示异常时先看本层开关 `active_self` 与祖先共同决定的 `active_chain`，在场景中再看 `active_in_hierarchy`。检查 `image.enabled`，对照原图 `sprite`、覆盖图 `override_sprite` 和生效图 `effective_sprite`，核实颜色、透明度、类型与 `fill_center`。在问题帧人工核对上层图像、遮罩、父级透明度、Canvas 排序和相机。节点激活不能证明玩家看得到或点得到。
-3. 在相同数据、语言、分辨率和动画时刻对照设计与实际截图。有正式页面构建 ID 且尺寸一致时可用 `project_compare_unity_screenshot`。分别报告静态差异、运行画面、真实交互和未验证项。仅有快照时，画面与交互仍待验证。
+3. 对每个状态的 `snapshot_id` 调用 `project_audit_unity_visual_layers`。优先核对 `fully_covered` 及 `same_sprite_and_bounds` 对应的上下层、按钮目标与换图代码。某个状态被盖住的底图，在另一状态可能透过空心边框显示。对 `unverified` 逐项核对原因，遮罩、不同父节点和多张图共同遮挡需另查。工具按当前 PNG 和局部尺寸计算，不能据此自动删层。
+4. 在相同数据、语言、分辨率和动画时刻对照设计与实际截图。有正式页面构建 ID 且尺寸一致时可用 `project_compare_unity_screenshot`。分别报告静态差异、运行画面、真实交互和未验证项。仅有快照时，画面与交互仍待验证。
 
 外部 Prefab 按原工程流程保存。只有需要登记复用时才用 `project_register_unity_prefab`。若同时交付受管控件或页面，仅对这些目标执行 `project_check_delivery` 和受管构建流程。

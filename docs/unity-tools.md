@@ -16,6 +16,7 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 | `project_inspect_unity_prefab` | 只读采集已有 Prefab 的组件、层级、布局、图像和绑定 |
 | `project_inspect_unity_instance` | 只读采集已加载场景的实例，记录当时的播放状态、Canvas、相机和组件值 |
 | `project_compare_unity_prefab` | 比较本机两份界面快照，列出节点、开关、图像、事件及引用差异 |
+| `project_audit_unity_visual_layers` | 读取一次检查结果和当前工程 PNG，估算同级图像的重复和遮挡 |
 | `project_check_delivery` | 按 `control_ids` 和 `page_ids` 批量检查静态试排和 Unity 构建条件，可用 `verify_request_ids` 核对指定的 Editor 复验回执 |
 | `project_unity_build_context` | 读取构建配置、制作定义、已解析的控件和请求状态 |
 | `project_configure_unity_build` | 传入 `expected_revision`、完整 `config`，设置 TMP 字体、材质、构建根目录和可选只读 Sprite |
@@ -51,6 +52,17 @@ SmartUI 保存公开控件目录、控件制作定义和预制体登记。正式
 - 结合 `ancestors`、`components`、`prefab_source` 与 `button` 查看父级影响、序列化对象引用、嵌套来源、持久事件的目标、方法和开关。不会收集业务文本、事件参数或运行时代码注册的回调。参数、绑定路径、动画与业务切换须另查项目实现和现场。
 
 调用 `project_compare_unity_prefab`，将两次检查的摘要分别传给 `before_id`、`after_id`。结果按 `review_counts` 汇总需复核的项目，`changes` 给出节点、字段、前值和后值。默认展示 50 条，可用 `offset`、`limit` 分页，最多 200 条。同一 Prefab 根按持久对象 ID 对比，其他情况按所选根的相对路径对比。路径不唯一时拒绝猜测。场景与资源的差异可能由业务赋值引起，结合状态和实际画面判断合理性。该检查独立于受管构建的 `verify`，不会自动修改或删除节点。
+
+### 检查同级图像遮挡
+
+调用 `project_audit_unity_visual_layers(project_root, snapshot_id)`。用每个业务状态各自的检查记录，图像文件变更后重新采集。结果按 `result_counts` 汇总，`pairs` 默认列出 50 对，可用 `offset`、`limit` 分页，每页最多 200 对。对照 `lower`、`upper` 的路径与对象 ID 查原记录。同一 Sprite、同一位置和尺寸的候选还会标记 `same_sprite_and_bounds`，有意的叠色也可能符合条件。
+
+- `fully_covered` 表示在当前计算条件下，下层所有非透明采样点都被这一张上图盖住。`contributes` 表示仍有点可透过该上图。分别看 `nonzero_pixels` 和 `remaining_pixels`。下图本身全透明会返回 `transparent_source`。
+- `unverified` 同时给出原因，如遮罩、非标准材质、旋转或缩放、非整数的相对位置与尺寸、资源不匹配或超过采样预算。缩小采集范围或在实际画面中核实。`excluded` 单列跳过的节点或图像对，包括未启用、不可见和半透明上图等情况。
+
+只检查同一父节点下、上层矩形包含下层矩形的 Image 对。顺序取自层级，实例还要核对渲染深度、屏幕四角投影和画布相机。世界空间画布实例、已启用的内置阴影与描边等情况标为无法确定。按每个局部单位一个采样点，使用当前工程完整 PNG 的 Alpha 和双线性采样计算 Simple 与 Sliced 图像，九宫格考虑边距、中心填充和像素倍率。无 Canvas 时按每单位 100 参考像素计算并标记 `assumed_reference_ppu`。资源身份与尺寸会核对，记录中没有封存历史 PNG 内容。
+
+跨父级、部分相交、多层共同遮挡、文字、自定义网格效果、布局脚本后续写入、压缩与屏幕实际采样均需结合运行画面另查。超过 25 万对同级组合或 2,000 对待查图像时需要缩小范围。每次检查最多采样 800 万个点，结果只供复核，不修改资产或交付状态。
 
 ## 检查交付条件和复验回执
 

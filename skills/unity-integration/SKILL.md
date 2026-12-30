@@ -11,7 +11,7 @@ description: 为已有 Unity 业务界面换肤，检查 Prefab 和场景实例�
 
 ## 已有业务界面换肤
 
-原界面已有脚本、事件或运行时状态时，先读[已有业务界面换肤与验收](references/reskin.md)。从原 Prefab 和真实业务入口开始，不要求先建立受管页面。按区域核对取材和绑定，分别检查组件状态与业务切换。用 `project_inspect_unity_prefab`、`project_inspect_unity_instance` 只读观察，用 `project_compare_unity_prefab` 对照同一目标的两次记录。外部 Prefab 由原工程维护，生成器不接管。
+原界面已有脚本、事件或运行时状态时，先读[已有业务界面换肤与验收](references/reskin.md)。从原 Prefab 和真实业务入口开始，不要求先建立受管页面。按区域核对取材和绑定，分别检查组件状态与业务切换。用 `project_inspect_unity_prefab`、`project_inspect_unity_instance` 只读观察，用 `project_compare_unity_prefab` 对照同一目标的两次记录，用 `project_audit_unity_visual_layers` 检查各业务状态的同级图像遮挡。外部 Prefab 由原工程维护，生成器不接管。
 
 ## 构建受管控件和页面
 
